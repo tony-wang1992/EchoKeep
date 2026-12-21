@@ -1,0 +1,71 @@
+name: Build Unsigned EchoKeep IPA
+
+on:
+  push:
+    branches: [ main, master ]
+    paths-ignore:
+      - 'docs/**'
+      - '*.md'
+      - '.gitignore'
+  workflow_dispatch:
+
+jobs:
+  build-ipa:
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Resolve Swift Packages
+        run: |
+          xcodebuild \
+            -project EchoKeep.xcodeproj \
+            -scheme EchoKeep \
+            -resolvePackageDependencies
+
+      - name: Build EchoKeep (Release unsigned iphoneos)
+        run: |
+          xcodebuild \
+            -project EchoKeep.xcodeproj \
+            -scheme EchoKeep \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            clean build
+
+      - name: Verify app bundle and Info.plist keys
+        run: |
+          APP="build/Build/Products/Release-iphoneos/EchoKeep.app"
+          test -f "$APP/EchoKeep"
+          lipo -info "$APP/EchoKeep"
+          /usr/libexec/PlistBuddy -c "Print :UIBackgroundModes" "$APP/Info.plist"
+          /usr/libexec/PlistBuddy -c "Print :NSMicrophoneUsageDescription" "$APP/Info.plist"
+          /usr/libexec/PlistBuddy -c "Print :NSSpeechRecognitionUsageDescription" "$APP/Info.plist"
+          /usr/libexec/PlistBuddy -c "Print :MinimumOSVersion" "$APP/Info.plist"
+
+      - name: Package unsigned IPA
+        run: |
+          rm -rf Payload dist
+          mkdir -p Payload dist
+          cp -r build/Build/Products/Release-iphoneos/EchoKeep.app Payload/
+          zip -r dist/EchoKeep-v1.0.0.ipa Payload
+          (cd dist && shasum -a 256 EchoKeep-v1.0.0.ipa > SHA256SUMS.txt)
+          ls -lh dist/
+          cat dist/SHA256SUMS.txt
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: EchoKeep-v1.0.0-ipa
+          path: |
+            dist/EchoKeep-v1.0.0.ipa
+            dist/SHA256SUMS.txt

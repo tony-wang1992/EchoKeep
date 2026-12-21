@@ -1,0 +1,360 @@
+import Foundation
+import SwiftData
+
+/// 后台并发安全的 SwiftData 读写 Actor。
+/// 所有方法均仅接受/返回 `Sendable` 基础类型或 Snapshot 值类型，
+/// 杜绝跨线程访问 `@Model` 实例导致的数据竞争或崩溃。
+@ModelActor
+actor RecordingStoreActor {
+    // MARK: - 录音切片 CRUD
+
+    func insertSegment(
+        id: UUID,
+        startDate: Date,
+        fileName: String,
+        sampleRate: Int,
+        bitRate: Int,
+        syncStatus: SyncStatus = .localOnly
+    ) throws -> SegmentSnapshot {
+        let model = RecordingSegment(
+            id: id,
+            startDate: startDate,
+            endDate: startDate,
+            fileName: fileName,
+            duration: 0,
+            fileSize: 0,
+            syncStatus: syncStatus,
+            segmentType: .recording,
+            sampleRate: sampleRate,
+            bitRate: bitRate
+        )
+        modelContext.insert(model)
+        try modelContext.save()
+        return model.snapshot()
+    }
+
+    func finalizeSegment(
+        id: UUID,
+        endDate: Date,
+        duration: TimeInterval,
+        fileSize: Int64,
+        syncStatus: SyncStatus
+    ) throws -> SegmentSnapshot? {
+        let descriptor = FetchDescriptor<RecordingSegment>(
+            predicate: #Predicate { $0.id == id }
+        )
+        guard let model = try modelContext.fetch(descriptor).first else { return nil }
+        model.endDate = max(model.startDate, endDate)
+        model.duration = max(0, duration)
+        model.fileSize = max(0, fileSize)
+        model.syncStatus = syncStatus
+        try modelContext.save()
+        return model.snapshot()
+    }
+
+    func insertGapSegment(startDate: Date, endDate: Date, reason: String) throws -> SegmentSnapshot {
+        let clampedEnd = max(startDate, endDate)
+        let model = RecordingSegment(
+            id: UUID(),
+            startDate: startDate,
+            endDate: clampedEnd,
+            fileName: "",
+            duration: clampedEnd.timeIntervalSince(startDate),
+            fileSize: 0,
+            syncStatus: .localOnly,
+            segmentType: .interruptionGap,
+            sampleRate: 0,
+            bitRate: 0,
+            note: reason
+        )
+        modelContext.insert(model)
+        try modelContext.save()
+        return model.snapshot()
+    }
+
+    func updateSyncStatus(id: UUID, status: SyncStatus) throws {
+        let descriptor = FetchDescriptor<RecordingSegment>(
+            predicate: #Predicate { $0.id == id }
+        )
+        guard let model = try modelContext.fetch(descriptor).first else { return }
+        model.syncStatus = status
+        try modelContext.save()
+    }
+
+    func updateMusicRegions(id: UUID, regions: [MusicRegion]) throws {
+        let descriptor = FetchDescriptor<RecordingSegment>(
+            predicate: #Predicate { $0.id == id }
+        )
+        guard let model = try modelContext.fetch(descriptor).first else { return }
+        model.musicRegions = regions
+        try modelContext.save()
+    }
+
+    func deleteSegment(id: UUID) throws {
+        let descriptor = FetchDescriptor<RecordingSegment>(
+            predicate: #Predicate { $0.id == id }
+        )
+        if let model = try modelContext.fetch(descriptor).first {
+            if !model.fileName.isEmpty {
+                try? FileManager.default.removeItem(at: StoragePaths.recordingURL(for: model.fileName))
+                try? FileManager.default.removeItem(at: StoragePaths.waveformCacheURL(for: model.id))
+            }
+            modelContext.delete(model)
+            try modelContext.save()
+        }
+    }
+
+    func fetchSegments(forDay day: Date) throws -> [SegmentSnapshot] {
+        let calendar = Calendar.current
+        let startOfDay = calendar.startOfDay(for: day)
+        guard let endOfDay = calendar.date(byAdding: .day, value: 1, to: startOfDay) else {
+            return []
+        }
+        return try fetchSegments(overlapping: startOfDay, end: endOfDay)
+    }
+
+    func fetchSegments(overlapping start: Date, end: Date) throws -> [SegmentSnapshot] {
+        let descriptor = FetchDescriptor<RecordingSegment>(
+            predicate: #Predicate { $0.endDate >= start && $0.startDate <= end },
+            sortBy: [SortDescriptor(\.startDate, order: .forward)]
+        )
+        return try modelContext.fetch(descriptor).map { $0.snapshot() }
+    }
+
+    func fetchTodayRecordedDuration(activeSegmentID: UUID? = nil) throws -> TimeInterval {
+        let segments = try fetchSegments(forDay: Date())
+        return segments
+            .filter { $0.segmentType == .recording && $0.id != activeSegmentID }
+            .reduce(0) { $0 + $1.duration }
+    }
+
+    func fetchPendingSyncSegments(activeSegmentID: UUID?) throws -> [SegmentSnapshot] {
+        let pendingRaw = SyncStatus.pendingUpload.rawValue
+        let failedRaw = SyncStatus.failed.rawValue
+        let recordingRaw = SegmentType.recording.rawValue
+        let descriptor = FetchDescriptor<RecordingSegment>(
+            predicate: #Predicate {
+                $0.segmentTypeRaw == recordingRaw &&
+                ($0.syncStatusRaw == pendingRaw || $0.syncStatusRaw == failedRaw)
+            },
+            sortBy: [SortDescriptor(\.startDate, order: .forward)]
+        )
+        return try modelContext.fetch(descriptor)
+            .filter { $0.id != activeSegmentID && $0.duration > 0 }
+            .map { $0.snapshot() }
+    }
+
+    func fetchPendingSyncCount(activeSegmentID: UUID?) throws -> Int {
+        try fetchPendingSyncSegments(activeSegmentID: activeSegmentID).count
+    }
+
+    func fetchPurgeableSyncedSegments(olderThanDays days: Int) throws -> [SegmentSnapshot] {
+        guard days > 0 else { return [] }
+        let cutoff = Date().addingTimeInterval(-TimeInterval(days * 86400))
+        let syncedRaw = SyncStatus.synced.rawValue
+        let recordingRaw = SegmentType.recording.rawValue
+        let descriptor = FetchDescriptor<RecordingSegment>(
+            predicate: #Predicate {
+                $0.segmentTypeRaw == recordingRaw &&
+                $0.syncStatusRaw == syncedRaw &&
+                $0.endDate < cutoff
+            },
+            sortBy: [SortDescriptor(\.startDate, order: .forward)]
+        )
+        return try modelContext.fetch(descriptor).map { $0.snapshot() }
+    }
+
+    /// 修复因系统强杀/崩溃而未能正确封存的切片（`duration == 0` 且非当前录制切片）。
+    func repairOrphanedSegments(excluding activeSegmentID: UUID?) throws -> Int {
+        let recordingRaw = SegmentType.recording.rawValue
+        let descriptor = FetchDescriptor<RecordingSegment>(
+            predicate: #Predicate { $0.segmentTypeRaw == recordingRaw && $0.duration == 0 }
+        )
+        let orphans = try modelContext.fetch(descriptor).filter { $0.id != activeSegmentID }
+        var repaired = 0
+        for model in orphans {
+            let url = StoragePaths.recordingURL(for: model.fileName)
+            let size = StoragePaths.fileSizeBytes(at: url)
+            if size > 0 {
+                let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
+                let modified = (attrs?[.modificationDate] as? Date) ?? model.startDate
+                model.endDate = max(model.startDate, modified)
+                let approxDuration = max(0, model.endDate.timeIntervalSince(model.startDate))
+                model.duration = approxDuration
+                model.fileSize = size
+                model.syncStatus = .pendingUpload
+                repaired += 1
+            } else {
+                modelContext.delete(model)
+            }
+        }
+        if !orphans.isEmpty {
+            try modelContext.save()
+        }
+        return repaired
+    }
+
+    /// 将无 iCloud 权限时历史遗留的 `pendingUpload` 重置为 `localOnly`（避免无意义计数）。
+    func downgradePendingToLocalOnly() throws {
+        let pendingRaw = SyncStatus.pendingUpload.rawValue
+        let failedRaw = SyncStatus.failed.rawValue
+        let descriptor = FetchDescriptor<RecordingSegment>(
+            predicate: #Predicate { $0.syncStatusRaw == pendingRaw || $0.syncStatusRaw == failedRaw }
+        )
+        let items = try modelContext.fetch(descriptor)
+        guard !items.isEmpty else { return }
+        for item in items {
+            item.syncStatus = .localOnly
+        }
+        try modelContext.save()
+    }
+
+    // MARK: - 书签 CRUD
+
+    func insertBookmark(timestamp: Date = Date(), label: String, segmentID: UUID?) throws -> BookmarkSnapshot {
+        let cleanLabel = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        let model = RecordingBookmark(
+            id: UUID(),
+            timestamp: timestamp,
+            label: cleanLabel.isEmpty ? "重点标记" : cleanLabel,
+            segmentID: segmentID
+        )
+        modelContext.insert(model)
+        try modelContext.save()
+        return model.snapshot()
+    }
+
+    func fetchBookmarks(forDay day: Date) throws -> [BookmarkSnapshot] {
+        let calendar = Calendar.current
+        let startOfDay = calendar.startOfDay(for: day)
+        guard let endOfDay = calendar.date(byAdding: .day, value: 1, to: startOfDay) else {
+            return []
+        }
+        let descriptor = FetchDescriptor<RecordingBookmark>(
+            predicate: #Predicate { $0.timestamp >= startOfDay && $0.timestamp < endOfDay },
+            sortBy: [SortDescriptor(\.timestamp, order: .forward)]
+        )
+        return try modelContext.fetch(descriptor).map { $0.snapshot() }
+    }
+
+    func deleteBookmark(id: UUID) throws {
+        let descriptor = FetchDescriptor<RecordingBookmark>(
+            predicate: #Predicate { $0.id == id }
+        )
+        if let model = try modelContext.fetch(descriptor).first {
+            modelContext.delete(model)
+            try modelContext.save()
+        }
+    }
+
+    // MARK: - 中断日志 CRUD
+
+    func insertInterruptionStart(id: UUID, beganAt: Date, reason: String) throws -> InterruptionSnapshot {
+        let model = InterruptionEvent(
+            id: id,
+            beganAt: beganAt,
+            recoveredAt: nil,
+            missedDuration: 0,
+            reason: reason,
+            recoverySource: "等待恢复",
+            retryAttempts: 0,
+            wasSuccessful: false
+        )
+        modelContext.insert(model)
+        try modelContext.save()
+        return model.snapshot()
+    }
+
+    func updateInterruptionProgress(id: UUID, attempts: Int, recoverySource: String) throws {
+        let descriptor = FetchDescriptor<InterruptionEvent>(
+            predicate: #Predicate { $0.id == id }
+        )
+        guard let model = try modelContext.fetch(descriptor).first else { return }
+        model.retryAttempts = attempts
+        model.recoverySource = recoverySource
+        try modelContext.save()
+    }
+
+    func completeInterruption(
+        id: UUID,
+        recoveredAt: Date,
+        recoverySource: String,
+        retryAttempts: Int,
+        wasSuccessful: Bool
+    ) throws -> InterruptionSnapshot? {
+        let descriptor = FetchDescriptor<InterruptionEvent>(
+            predicate: #Predicate { $0.id == id }
+        )
+        guard let model = try modelContext.fetch(descriptor).first else { return nil }
+        model.recoveredAt = recoveredAt
+        model.missedDuration = max(0, recoveredAt.timeIntervalSince(model.beganAt))
+        model.recoverySource = recoverySource
+        model.retryAttempts = retryAttempts
+        model.wasSuccessful = wasSuccessful
+        try modelContext.save()
+        return model.snapshot()
+    }
+
+    func clearInterruptionLogs() throws {
+        let descriptor = FetchDescriptor<InterruptionEvent>()
+        let all = try modelContext.fetch(descriptor)
+        for event in all {
+            modelContext.delete(event)
+        }
+        try modelContext.save()
+    }
+
+    // MARK: - 导出记录 CRUD
+
+    func insertExportedItem(
+        id: UUID = UUID(),
+        title: String,
+        fileName: String,
+        format: ExportFormat,
+        fileSize: Int64,
+        sourceStartDate: Date,
+        sourceEndDate: Date,
+        duration: TimeInterval,
+        enhancedSpeech: Bool,
+        destination: ExportDestination
+    ) throws -> ExportedItemSnapshot {
+        let model = ExportedItem(
+            id: id,
+            createdAt: Date(),
+            title: title,
+            fileName: fileName,
+            format: format,
+            fileSize: fileSize,
+            sourceStartDate: sourceStartDate,
+            sourceEndDate: sourceEndDate,
+            duration: duration,
+            enhancedSpeech: enhancedSpeech,
+            destination: destination
+        )
+        modelContext.insert(model)
+        try modelContext.save()
+        return model.snapshot()
+    }
+
+    func renameExportedItem(id: UUID, newTitle: String) throws {
+        let clean = newTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return }
+        let descriptor = FetchDescriptor<ExportedItem>(
+            predicate: #Predicate { $0.id == id }
+        )
+        guard let model = try modelContext.fetch(descriptor).first else { return }
+        model.title = clean
+        try modelContext.save()
+    }
+
+    func deleteExportedItem(id: UUID) throws {
+        let descriptor = FetchDescriptor<ExportedItem>(
+            predicate: #Predicate { $0.id == id }
+        )
+        if let model = try modelContext.fetch(descriptor).first {
+            try? FileManager.default.removeItem(at: model.fileURL)
+            modelContext.delete(model)
+            try modelContext.save()
+        }
+    }
+}

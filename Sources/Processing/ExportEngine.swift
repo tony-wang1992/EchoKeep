@@ -1,0 +1,420 @@
+import AVFoundation
+import Foundation
+
+struct ExportRequest: Sendable {
+    let title: String
+    let startDate: Date
+    let endDate: Date
+    let format: ExportFormat
+    let destination: ExportDestination
+    let enhanceSpeech: Bool
+    let localeID: String
+    let includeAIPromptHeader: Bool
+    let aiPromptText: String
+    let targetBitRate: Int
+    let targetSampleRate: Int
+}
+
+struct ExportResult: Sendable, Identifiable {
+    let id: UUID
+    let fileURL: URL
+    let fileName: String
+    let format: ExportFormat
+    let fileSize: Int64
+    let duration: TimeInterval
+    let savedItem: ExportedItemSnapshot?
+    let generatedText: String?
+}
+
+enum ExportError: LocalizedError {
+    case noRecordingInRange
+    case compositionFailed(String)
+    case exportFailed(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .noRecordingInRange:
+            return "所选时间段内没有可导出的正常录音切片。"
+        case .compositionFailed(let msg):
+            return "跨切片拼接失败：\(msg)"
+        case .exportFailed(let msg):
+            return "导出失败：\(msg)"
+        }
+    }
+}
+
+/// 跨切片无缝拼接与多格式导出引擎（M4A / MP3 / Markdown / TXT）。
+actor ExportEngine {
+    /// 主流 AI 工具单文件上传安全阈值（50 MB）
+    static let aiPlatformMaxFileSizeBytes: Int64 = 50 * 1024 * 1024
+    /// 自动分段导出目标单片大小（45 MB，留足安全余量）
+    static let autoSplitTargetBytes: Int64 = 45 * 1024 * 1024
+
+    private let store: RecordingStoreActor
+    private let cloudSync: CloudSyncManager
+    private let mp3Encoder = MP3EncoderService()
+    private let transcriber = AppleOnDeviceTranscriber()
+
+    init(store: RecordingStoreActor, cloudSync: CloudSyncManager) {
+        self.store = store
+        self.cloudSync = cloudSync
+    }
+
+    // MARK: - 大小预估与智能分段建议
+
+    /// 根据所选时段内真实录音切片估算输出文件字节数。
+    static func estimateSizeBytes(
+        segments: [SegmentSnapshot],
+        startDate: Date,
+        endDate: Date,
+        format: ExportFormat,
+        targetBitRate: Int
+    ) -> Int64 {
+        let coveredSeconds = segments
+            .filter { $0.segmentType == .recording }
+            .reduce(0.0) { acc, seg in
+                let overlapStart = max(startDate, seg.startDate)
+                let overlapEnd = min(endDate, seg.endDate)
+                return acc + max(0, overlapEnd.timeIntervalSince(overlapStart))
+            }
+
+        guard coveredSeconds > 0 else { return 0 }
+
+        switch format {
+        case .m4a:
+            return Int64(coveredSeconds * (Double(targetBitRate) / 8.0) * 1.04)
+        case .mp3:
+            let mp3Bps = max(32000, targetBitRate)
+            return Int64(coveredSeconds * (Double(mp3Bps) / 8.0) * 1.02)
+        case .markdown, .txt:
+            // 约按每秒 4 个中文字符（UTF-8 约 12 字节/秒）+ 头部元数据估算
+            return Int64(coveredSeconds * 12.0) + 1200
+        }
+    }
+
+    /// 当预估体积超过 50 MB 时，将 `[startDate, endDate]` 自动切分为每段 ≤ 45 MB 的多个时间段。
+    static func splitTimeRangesIfNeeded(
+        startDate: Date,
+        endDate: Date,
+        estimatedBytes: Int64
+    ) -> [(start: Date, end: Date)] {
+        guard estimatedBytes > aiPlatformMaxFileSizeBytes else {
+            return [(startDate, endDate)]
+        }
+        let parts = Int(ceil(Double(estimatedBytes) / Double(autoSplitTargetBytes)))
+        let totalDuration = max(1, endDate.timeIntervalSince(startDate))
+        let chunkDuration = totalDuration / Double(max(2, parts))
+
+        var ranges: [(start: Date, end: Date)] = []
+        var cursor = startDate
+        for idx in 0..<parts {
+            let next = (idx == parts - 1) ? endDate : cursor.addingTimeInterval(chunkDuration)
+            ranges.append((cursor, next))
+            cursor = next
+        }
+        return ranges
+    }
+
+    // MARK: - 执行导出
+
+    func export(
+        request: ExportRequest,
+        segments: [SegmentSnapshot],
+        progress: (@Sendable (Double, String) -> Void)?
+    ) async throws -> ExportResult {
+        let overlapping = segments
+            .filter { $0.segmentType == .recording && $0.endDate > request.startDate && $0.startDate < request.endDate }
+            .sorted { $0.startDate < $1.startDate }
+
+        guard !overlapping.isEmpty else {
+            throw ExportError.noRecordingInRange
+        }
+
+        let exportID = UUID()
+        let fileName = makeExportFileName(title: request.title, format: request.format, id: exportID)
+        let finalURL: URL
+        if request.destination == .appLibrary {
+            finalURL = StoragePaths.exportURL(for: fileName)
+        } else {
+            finalURL = StoragePaths.tempDirectory.appendingPathComponent(fileName)
+        }
+
+        progress?(0.05, "正在准备跨切片拼接…")
+
+        // 1. 先跨切片拼接并精准裁切为临时 M4A
+        let composedM4A = StoragePaths.uniqueTempURL(prefix: "composed", fileExtension: "m4a")
+        defer { try? FileManager.default.removeItem(at: composedM4A) }
+
+        let composedDuration = try await composeRange(
+            segments: overlapping,
+            startDate: request.startDate,
+            endDate: request.endDate,
+            outputURL: composedM4A
+        )
+
+        progress?(0.30, "拼接完成，正在处理…")
+
+        // 2. 如需离线语音增强，执行 SpeechIsolationPipeline
+        var workingAudioURL = composedM4A
+        var enhancedTempURL: URL?
+        defer {
+            if let enhancedTempURL {
+                try? FileManager.default.removeItem(at: enhancedTempURL)
+            }
+        }
+
+        if request.enhanceSpeech {
+            let tempEnhanced = StoragePaths.uniqueTempURL(prefix: "enh", fileExtension: "m4a")
+            enhancedTempURL = tempEnhanced
+            let pipeline = SpeechIsolationPipeline.makeDefault()
+            progress?(0.35, "正在执行离线人声增强…")
+            workingAudioURL = try await pipeline.processor.enhanceSpeech(
+                inputURL: composedM4A,
+                outputURL: tempEnhanced
+            ) { subProgress in
+                progress?(0.35 + subProgress * 0.25, "正在执行离线人声增强…")
+            }
+        }
+
+        // 3. 按目标格式输出
+        var generatedText: String?
+        let fm = FileManager.default
+        if fm.fileExists(atPath: finalURL.path) {
+            try? fm.removeItem(at: finalURL)
+        }
+
+        switch request.format {
+        case .m4a:
+            progress?(0.80, "正在封装 M4A 文件…")
+            try fm.copyItem(at: workingAudioURL, to: finalURL)
+            StoragePaths.applyBackgroundWritableProtection(to: finalURL)
+
+        case .mp3:
+            progress?(0.65, "正在离线编码 MP3…")
+            _ = try await mp3Encoder.encodeToMP3(
+                sourceURL: workingAudioURL,
+                destinationURL: finalURL,
+                sampleRate: request.targetSampleRate,
+                bitrateKbps: max(32, request.targetBitRate / 1000)
+            ) { subProgress in
+                progress?(0.65 + subProgress * 0.30, "正在离线编码 MP3…")
+            }
+
+        case .markdown, .txt:
+            progress?(0.60, "正在进行设备端离线语音转文字…")
+            let transcriptSegments = try await transcriber.transcribe(
+                audioURL: workingAudioURL,
+                startDate: request.startDate,
+                localeID: request.localeID
+            ) { subProgress in
+                progress?(0.60 + subProgress * 0.35, "离线转文字中 (\(Int(subProgress * 100))%)…")
+            }
+
+            let text = Self.formatTranscript(
+                title: request.title,
+                startDate: request.startDate,
+                endDate: request.endDate,
+                duration: composedDuration,
+                segments: transcriptSegments,
+                format: request.format,
+                includeAIPromptHeader: request.includeAIPromptHeader,
+                aiPromptText: request.aiPromptText
+            )
+            generatedText = text
+            try text.write(to: finalURL, atomically: true, encoding: .utf8)
+            StoragePaths.applyBackgroundWritableProtection(to: finalURL)
+        }
+
+        let fileSize = StoragePaths.fileSizeBytes(at: finalURL)
+        var savedSnapshot: ExportedItemSnapshot?
+        if request.destination == .appLibrary {
+            savedSnapshot = try? await store.insertExportedItem(
+                id: exportID,
+                title: request.title,
+                fileName: fileName,
+                format: request.format,
+                fileSize: fileSize,
+                sourceStartDate: request.startDate,
+                sourceEndDate: request.endDate,
+                duration: composedDuration,
+                enhancedSpeech: request.enhanceSpeech,
+                destination: request.destination
+            )
+        }
+
+        progress?(1.0, "导出完成")
+        return ExportResult(
+            id: exportID,
+            fileURL: finalURL,
+            fileName: fileName,
+            format: request.format,
+            fileSize: fileSize,
+            duration: composedDuration,
+            savedItem: savedSnapshot,
+            generatedText: generatedText
+        )
+    }
+
+    // MARK: - AVMutableComposition 跨切片精确拼接
+
+    /// 将跨越任意多个 30 分钟切片的 `[startDate, endDate]` 拼接为单一 `.m4a` 文件。
+    func composeRange(
+        segments: [SegmentSnapshot],
+        startDate: Date,
+        endDate: Date,
+        outputURL: URL
+    ) async throws -> TimeInterval {
+        let composition = AVMutableComposition()
+        guard let track = composition.addMutableTrack(
+            withMediaType: .audio,
+            preferredTrackID: kCMPersistentTrackID_Invalid
+        ) else {
+            throw ExportError.compositionFailed("无法创建音轨")
+        }
+
+        var cursor = CMTime.zero
+        var insertedCount = 0
+
+        for segment in segments {
+            let localURL = try await cloudSync.ensureLocalFileAvailable(for: segment)
+            let asset = AVURLAsset(url: localURL)
+            guard let sourceTrack = try? await asset.loadTracks(withMediaType: .audio).first,
+                  let assetDuration = try? await asset.load(.duration),
+                  assetDuration.seconds > 0.05 else {
+                continue
+            }
+
+            // 计算本切片在用户选区内的精确偏移
+            let overlapStart = max(startDate, segment.startDate)
+            let overlapEnd = min(endDate, segment.endDate)
+            let rawStartOffset = max(0, overlapStart.timeIntervalSince(segment.startDate))
+            let rawDuration = max(0, overlapEnd.timeIntervalSince(overlapStart))
+            guard rawDuration > 0.05 else { continue }
+
+            let clampedStart = min(rawStartOffset, max(0, assetDuration.seconds - 0.05))
+            let clampedDuration = min(rawDuration, assetDuration.seconds - clampedStart)
+            guard clampedDuration > 0.05 else { continue }
+
+            let timeRange = CMTimeRange(
+                start: CMTime(seconds: clampedStart, preferredTimescale: 600),
+                duration: CMTime(seconds: clampedDuration, preferredTimescale: 600)
+            )
+            try track.insertTimeRange(timeRange, of: sourceTrack, at: cursor)
+            cursor = CMTimeAdd(cursor, timeRange.duration)
+            insertedCount += 1
+        }
+
+        guard insertedCount > 0, cursor.seconds > 0.05 else {
+            throw ExportError.noRecordingInRange
+        }
+
+        let fm = FileManager.default
+        if fm.fileExists(atPath: outputURL.path) {
+            try fm.removeItem(at: outputURL)
+        }
+
+        guard let exportSession = AVAssetExportSession(
+            asset: composition,
+            presetName: AVAssetExportPresetAppleM4A
+        ) else {
+            throw ExportError.exportFailed("无法创建 AVAssetExportSession")
+        }
+        exportSession.outputURL = outputURL
+        exportSession.outputFileType = .m4a
+        exportSession.shouldOptimizeForNetworkUse = true
+
+        await exportSession.export()
+        if let error = exportSession.error {
+            throw ExportError.exportFailed(error.localizedDescription)
+        }
+        guard exportSession.status == .completed else {
+            throw ExportError.exportFailed("导出状态异常：\(exportSession.status.rawValue)")
+        }
+
+        StoragePaths.applyBackgroundWritableProtection(to: outputURL)
+        return cursor.seconds
+    }
+
+    // MARK: - 文本格式化（适配 DeepSeek / 豆包 / 元宝 / Gemini）
+
+    private static func formatTranscript(
+        title: String,
+        startDate: Date,
+        endDate: Date,
+        duration: TimeInterval,
+        segments: [TranscriptSegment],
+        format: ExportFormat,
+        includeAIPromptHeader: Bool,
+        aiPromptText: String
+    ) -> String {
+        let dayFmt = DateFormatter()
+        dayFmt.dateFormat = "yyyy-MM-dd"
+        let timeFmt = DateFormatter()
+        timeFmt.dateFormat = "HH:mm:ss"
+
+        let dateString = dayFmt.string(from: startDate)
+        let rangeString = "\(timeFmt.string(from: startDate)) – \(timeFmt.string(from: endDate))"
+        let durationString = formatDuration(duration)
+
+        var lines: [String] = []
+
+        if format == .markdown {
+            lines.append("# \(title)")
+            lines.append("")
+            lines.append("- **录制日期**：\(dateString)")
+            lines.append("- **时间范围**：\(rangeString)")
+            lines.append("- **有效时长**：\(durationString)")
+            lines.append("- **转写引擎**：Apple 设备端离线语音识别")
+            lines.append("")
+
+            if includeAIPromptHeader, !aiPromptText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                lines.append("## AI 总结指令（可直接复制给 DeepSeek / 豆包 / 元宝 / Gemini）")
+                lines.append("")
+                lines.append("> " + aiPromptText.replacingOccurrences(of: "\n", with: "\n> "))
+                lines.append("")
+            }
+
+            lines.append("## 带时间戳逐字稿")
+            lines.append("")
+        } else {
+            lines.append("\(title)")
+            lines.append("日期：\(dateString)  时间：\(rangeString)  时长：\(durationString)")
+            lines.append(String(repeating: "-", count: 40))
+            lines.append("")
+        }
+
+        if segments.isEmpty {
+            lines.append("（该时间段内未识别到清晰人声内容）")
+        } else {
+            for seg in segments {
+                let ts = timeFmt.string(from: seg.wallClockDate)
+                lines.append("[\(ts)] \(seg.text)")
+            }
+        }
+
+        lines.append("")
+        return lines.joined(separator: "\n")
+    }
+
+    private func makeExportFileName(title: String, format: ExportFormat, id: UUID) -> String {
+        let forbidden = CharacterSet(charactersIn: "/\\:?%*|\"<>")
+        let sanitized = title
+            .components(separatedBy: forbidden)
+            .joined(separator: "_")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let base = sanitized.isEmpty ? "EchoKeep_Export" : String(sanitized.prefix(40))
+        let shortID = String(id.uuidString.prefix(4))
+        return "\(base)_\(shortID).\(format.fileExtension)"
+    }
+
+    private static func formatDuration(_ seconds: TimeInterval) -> String {
+        let total = max(0, Int(seconds.rounded()))
+        let h = total / 3600
+        let m = (total % 3600) / 60
+        let s = total % 60
+        if h > 0 {
+            return String(format: "%d小时%02d分%02d秒", h, m, s)
+        }
+        return String(format: "%02d分%02d秒", m, s)
+    }
+}

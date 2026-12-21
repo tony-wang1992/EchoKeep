@@ -1,0 +1,81 @@
+name: EchoKeep
+options:
+  bundleIdPrefix: com.personal
+  deploymentTarget:
+    iOS: "17.0"
+  xcodeVersion: "15.2"
+  generateEmptyDirectories: true
+
+packages:
+  LAME-xcframework:
+    url: https://github.com/BB9z/LAME-xcframework.git
+    from: "3.100.3"
+
+configs:
+  Debug: debug
+  Release: release
+  Release-iCloud: release
+
+settings:
+  base:
+    SWIFT_VERSION: "5.9"
+    IPHONEOS_DEPLOYMENT_TARGET: "17.0"
+    TARGETED_DEVICE_FAMILY: "1"
+    SUPPORTS_MACCATALYST: "NO"
+    MARKETING_VERSION: "1.0.0"
+    CURRENT_PROJECT_VERSION: "1"
+    SWIFT_STRICT_CONCURRENCY: minimal
+    ENABLE_USER_SCRIPT_SANDBOXING: YES
+
+targets:
+  EchoKeep:
+    type: application
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: Sources
+      - path: Resources/Assets.xcassets
+    settings:
+      base:
+        PRODUCT_NAME: EchoKeep
+        PRODUCT_BUNDLE_IDENTIFIER: com.personal.echokeep
+        INFOPLIST_FILE: Resources/Info.plist
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        CODE_SIGN_ENTITLEMENTS: Resources/EchoKeep.entitlements
+      configs:
+        Debug:
+          CODE_SIGN_ENTITLEMENTS: Resources/EchoKeep.entitlements
+        Release:
+          CODE_SIGN_ENTITLEMENTS: Resources/EchoKeep.entitlements
+        Release-iCloud:
+          CODE_SIGN_ENTITLEMENTS: Resources/EchoKeep-iCloud.entitlements
+    dependencies:
+      - package: LAME-xcframework
+        product: LAME
+      - sdk: AVFoundation.framework
+      - sdk: CallKit.framework
+      - sdk: Speech.framework
+      - sdk: SoundAnalysis.framework
+      - sdk: CoreML.framework
+      - sdk: SwiftData.framework
+      - sdk: Network.framework
+      - sdk: UniformTypeIdentifiers.framework
+
+schemes:
+  EchoKeep:
+    build:
+      targets:
+        EchoKeep: all
+    run:
+      config: Debug
+    archive:
+      config: Release
+  EchoKeep-iCloud:
+    build:
+      targets:
+        EchoKeep: all
+    run:
+      config: Debug
+    archive:
+      config: Release-iCloud
