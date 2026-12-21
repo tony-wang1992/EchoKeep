@@ -180,26 +180,32 @@ final class NativeSpeechIsolationProcessor: AudioPostProcessor {
         var lastReportedProgress = 0.0
         while engine.manualRenderingSampleTime < sourceFile.length {
             try Task.checkCancellation()
-            let remaining = sourceFile.length - engine.manualRenderingSampleTime
-            let framesToRender = min(maxFrameCount, AVAudioFrameCount(remaining))
-            let status = try engine.renderOffline(framesToRender, to: renderBuffer)
+            let needSleep = try autoreleasepool { () -> Bool in
+                let remaining = sourceFile.length - engine.manualRenderingSampleTime
+                let framesToRender = min(maxFrameCount, AVAudioFrameCount(remaining))
+                let status = try engine.renderOffline(framesToRender, to: renderBuffer)
 
-            switch status {
-            case .success:
-                try outputFile.write(from: renderBuffer)
-            case .insufficientDataFromInputNode:
-                break
-            case .cannotDoInCurrentContext:
+                switch status {
+                case .success:
+                    try outputFile.write(from: renderBuffer)
+                    return false
+                case .insufficientDataFromInputNode:
+                    return false
+                case .cannotDoInCurrentContext:
+                    return true
+                case .error:
+                    engine.stop()
+                    throw NSError(
+                        domain: "EchoKeep.SpeechIsolation",
+                        code: -3,
+                        userInfo: [NSLocalizedDescriptionKey: "AVAudioEngine 离线渲染失败"]
+                    )
+                @unknown default:
+                    return false
+                }
+            }
+            if needSleep {
                 try await Task.sleep(for: .milliseconds(5))
-            case .error:
-                engine.stop()
-                throw NSError(
-                    domain: "EchoKeep.SpeechIsolation",
-                    code: -3,
-                    userInfo: [NSLocalizedDescriptionKey: "AVAudioEngine 离线渲染失败"]
-                )
-            @unknown default:
-                break
             }
 
             let ratio = Double(engine.manualRenderingSampleTime) / Double(sourceFile.length)

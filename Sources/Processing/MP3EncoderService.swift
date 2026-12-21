@@ -102,56 +102,87 @@ actor MP3EncoderService {
 
         let mp3BufferCapacity = 32 * 1024
         var mp3Buffer = [UInt8](repeating: 0, count: mp3BufferCapacity)
+        var scratchBuffer: [UInt8] = []
         var processedSamples: Int64 = 0
         let totalSamples = max(1, Int64(durationSeconds * Double(sampleRate)))
         var lastProgress = 0.0
 
-        while reader.status == .reading, let sampleBuffer = output.copyNextSampleBuffer() {
-            try Task.checkCancellation()
-            guard let blockBuffer = CMSampleBufferGetDataBuffer(sampleBuffer) else { continue }
-            let byteLength = CMBlockBufferGetDataLength(blockBuffer)
-            let sampleCount = byteLength / MemoryLayout<Int16>.size
-            guard sampleCount > 0 else { continue }
-
-            var pcmData = Data(count: byteLength)
-            let copyStatus = pcmData.withUnsafeMutableBytes { dst -> OSStatus in
-                guard let base = dst.baseAddress else { return -1 }
-                return CMBlockBufferCopyDataBytes(blockBuffer, atOffset: 0, dataLength: byteLength, destination: base)
-            }
-            guard copyStatus == kCMBlockBufferNoErr else { continue }
-
-            let neededCapacity = max(mp3BufferCapacity, Int(1.25 * Double(sampleCount)) + 7200)
-            if mp3Buffer.count < neededCapacity {
-                mp3Buffer = [UInt8](repeating: 0, count: neededCapacity)
-            }
-
-            let encodedBytes: Int32 = pcmData.withUnsafeBytes { pcmPtr in
-                let int16Ptr = pcmPtr.bindMemory(to: Int16.self)
-                guard let base = int16Ptr.baseAddress else { return 0 }
-                let mutableBase = UnsafeMutablePointer(mutating: base)
-                return mp3Buffer.withUnsafeMutableBytes { outPtr in
-                    guard let outBase = outPtr.bindMemory(to: UInt8.self).baseAddress else { return 0 }
-                    return lame_encode_buffer(
-                        lame,
-                        mutableBase,
-                        nil,
-                        Int32(sampleCount),
-                        outBase,
-                        Int32(outPtr.count)
-                    )
+        while reader.status == .reading {
+            let shouldContinue = try autoreleasepool { () -> Bool in
+                try Task.checkCancellation()
+                guard let sampleBuffer = output.copyNextSampleBuffer() else {
+                    return false
                 }
-            }
+                guard let blockBuffer = CMSampleBufferGetDataBuffer(sampleBuffer) else { return true }
+                let byteLength = CMBlockBufferGetDataLength(blockBuffer)
+                let sampleCount = byteLength / MemoryLayout<Int16>.size
+                guard sampleCount > 0 else { return true }
 
-            if encodedBytes > 0 {
-                try fileHandle.write(contentsOf: Data(mp3Buffer[0..<Int(encodedBytes)]))
-            }
+                let neededCapacity = max(mp3BufferCapacity, Int(1.25 * Double(sampleCount)) + 7200)
+                if mp3Buffer.count < neededCapacity {
+                    mp3Buffer = [UInt8](repeating: 0, count: neededCapacity)
+                }
 
-            processedSamples += Int64(sampleCount)
-            let ratio = min(0.98, Double(processedSamples) / Double(totalSamples))
-            if ratio - lastProgress >= 0.05 {
-                lastProgress = ratio
-                progress?(ratio)
+                func encodeFromPointer(_ base: UnsafePointer<Int8>, sampleCount: Int) -> Int32 {
+                    base.withMemoryRebound(to: Int16.self, capacity: sampleCount) { int16Ptr in
+                        let mutableBase = UnsafeMutablePointer(mutating: int16Ptr)
+                        return mp3Buffer.withUnsafeMutableBytes { outPtr in
+                            guard let outBase = outPtr.bindMemory(to: UInt8.self).baseAddress else { return 0 }
+                            return lame_encode_buffer(
+                                lame,
+                                mutableBase,
+                                nil,
+                                Int32(sampleCount),
+                                outBase,
+                                Int32(outPtr.count)
+                            )
+                        }
+                    }
+                }
+
+                var encodedBytes: Int32 = 0
+                var lengthAtOffset = 0
+                var totalLengthOut = 0
+                var dataPointer: UnsafeMutablePointer<Int8>?
+                let ptrStatus = CMBlockBufferGetDataPointer(
+                    blockBuffer,
+                    atOffset: 0,
+                    lengthAtOffsetOut: &lengthAtOffset,
+                    totalLengthOut: &totalLengthOut,
+                    dataPointerOut: &dataPointer
+                )
+                if ptrStatus == kCMBlockBufferNoErr, let dataPointer, lengthAtOffset == byteLength {
+                    encodedBytes = encodeFromPointer(dataPointer, sampleCount: sampleCount)
+                } else {
+                    if scratchBuffer.count < byteLength {
+                        scratchBuffer = [UInt8](repeating: 0, count: byteLength)
+                    }
+                    let copyStatus = scratchBuffer.withUnsafeMutableBytes { dst -> OSStatus in
+                        guard let base = dst.baseAddress else { return -1 }
+                        return CMBlockBufferCopyDataBytes(blockBuffer, atOffset: 0, dataLength: byteLength, destination: base)
+                    }
+                    if copyStatus == kCMBlockBufferNoErr {
+                        encodedBytes = scratchBuffer.withUnsafeBytes { ptr in
+                            guard let base = ptr.bindMemory(to: Int8.self).baseAddress else { return 0 }
+                            return encodeFromPointer(base, sampleCount: sampleCount)
+                        }
+                    }
+                }
+
+                if encodedBytes > 0 {
+                    // 零拷贝 ArraySlice 写入，避免每帧分配临时 Data
+                    try fileHandle.write(contentsOf: mp3Buffer.prefix(Int(encodedBytes)))
+                }
+
+                processedSamples += Int64(sampleCount)
+                let ratio = min(0.98, Double(processedSamples) / Double(totalSamples))
+                if ratio - lastProgress >= 0.05 {
+                    lastProgress = ratio
+                    progress?(ratio)
+                }
+                return true
             }
+            if !shouldContinue { break }
         }
 
         if reader.status == .failed {
@@ -163,7 +194,7 @@ actor MP3EncoderService {
             return lame_encode_flush(lame, outBase, Int32(outPtr.count))
         }
         if flushedBytes > 0 {
-            try fileHandle.write(contentsOf: Data(mp3Buffer[0..<Int(flushedBytes)]))
+            try fileHandle.write(contentsOf: mp3Buffer.prefix(Int(flushedBytes)))
         }
 
         StoragePaths.applyBackgroundWritableProtection(to: destinationURL)

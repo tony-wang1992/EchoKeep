@@ -2,6 +2,7 @@ import Foundation
 import Observation
 import SwiftData
 import SwiftUI
+import UIKit
 
 enum AppTab: Hashable, CaseIterable {
     case record
@@ -60,7 +61,15 @@ final class AppCoordinator {
     // MARK: - 前台专用任务（进入后台必须立即 cancel）
 
     private var meteringTask: Task<Void, Never>?
+    private var memoryWarningToken: NSObjectProtocol?
     private var didBootstrap = false
+
+    deinit {
+        meteringTask?.cancel()
+        if let memoryWarningToken {
+            NotificationCenter.default.removeObserver(memoryWarningToken)
+        }
+    }
 
     init(modelContainer: ModelContainer) {
         let settings = AppSettings()
@@ -136,6 +145,19 @@ final class AppCoordinator {
         recoveryManager.onRecoveryLogUpdated = { [weak self] in
             self?.timelineRefreshToken = UUID()
         }
+
+        // 系统低内存告警时主动释放波形内存缓存与过期临时文件，降低 Jetsam 回收风险
+        memoryWarningToken = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                await self.waveformCache.invalidateMemoryCache()
+                StoragePaths.purgeStaleTempFiles(olderThanHours: 0.5)
+            }
+        }
     }
 
     // MARK: - 启动初始化
@@ -189,6 +211,10 @@ final class AppCoordinator {
             // 双保险：离开前台立即彻底停止分贝采样与 UI 刷新
             stopForegroundMeteringLoop()
             engine.setMeteringActive(false)
+            if phase == .background {
+                // 切入后台后主动释放波形内存缓存（磁盘 .wf 缓存仍保留，回前台毫秒级恢复）
+                Task { await self.waveformCache.invalidateMemoryCache() }
+            }
         @unknown default:
             stopForegroundMeteringLoop()
             engine.setMeteringActive(false)

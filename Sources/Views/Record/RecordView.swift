@@ -60,6 +60,9 @@ struct RecordView: View {
                     // 省电与音频参数标签行
                     telemetryBadges
 
+                    // 录制前可选：仅保留说话片段（自动切除空白无说话部分）
+                    speechOnlyModeCard
+
                     // 操作按钮区：开始/停止 + 手动打标
                     actionButtons
                 }
@@ -244,6 +247,48 @@ struct RecordView: View {
         .padding(.vertical, 8)
         .background(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(Color(.secondarySystemGroupedBackground))
+        )
+    }
+
+    private var speechOnlyModeCard: some View {
+        @Bindable var settings = coordinator.settings
+
+        return VStack(alignment: .leading, spacing: 8) {
+            Toggle(isOn: $settings.keepSpeechOnlyWhileRecording) {
+                HStack(spacing: 8) {
+                    Image(systemName: "waveform.and.magnifyingglass")
+                        .foregroundStyle(settings.keepSpeechOnlyWhileRecording ? Color("AccentColor") : .secondary)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("仅保留说话片段（自动删除空白）")
+                            .font(.subheadline.weight(.semibold))
+                        Text(settings.keepSpeechOnlyWhileRecording
+                             ? "灵敏度：\(settings.silenceTrimSensitivity.shortName) · 切片封存时离线去空，纯空白切片直接删除"
+                             : "关闭时完整保留全时段原始录音（导出前仍可消除空白）")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+            .onChange(of: settings.keepSpeechOnlyWhileRecording) { _, _ in
+                coordinator.applyUpdatedRecordingConfig()
+            }
+
+            if settings.keepSpeechOnlyWhileRecording {
+                Picker("去空灵敏度", selection: $settings.silenceTrimSensitivityRaw) {
+                    ForEach(SilenceTrimSensitivity.allCases) { level in
+                        Text(level.shortName).tag(level.rawValue)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .onChange(of: settings.silenceTrimSensitivityRaw) { _, _ in
+                    coordinator.applyUpdatedRecordingConfig()
+                }
+            }
+        }
+        .padding(14)
+        .background(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
                 .fill(Color(.secondarySystemGroupedBackground))
         )
     }

@@ -8,6 +8,8 @@ struct ExportRequest: Sendable {
     let format: ExportFormat
     let destination: ExportDestination
     let enhanceSpeech: Bool
+    let removeSilence: Bool
+    let silenceTrimOptions: SilenceTrimOptions
     let localeID: String
     let includeAIPromptHeader: Bool
     let aiPromptText: String
@@ -22,12 +24,14 @@ struct ExportResult: Sendable, Identifiable {
     let format: ExportFormat
     let fileSize: Int64
     let duration: TimeInterval
+    let silenceRemovedSeconds: TimeInterval
     let savedItem: ExportedItemSnapshot?
     let generatedText: String?
 }
 
 enum ExportError: LocalizedError {
     case noRecordingInRange
+    case allSilenceRemoved
     case compositionFailed(String)
     case exportFailed(String)
 
@@ -35,6 +39,8 @@ enum ExportError: LocalizedError {
         switch self {
         case .noRecordingInRange:
             return "所选时间段内没有可导出的正常录音切片。"
+        case .allSilenceRemoved:
+            return "所选时间段全部为空白无说话内容，已自动取消导出。可尝试调高灵敏度（例如 -44 dB）。"
         case .compositionFailed(let msg):
             return "跨切片拼接失败：\(msg)"
         case .exportFailed(let msg):
@@ -54,6 +60,7 @@ actor ExportEngine {
     private let cloudSync: CloudSyncManager
     private let mp3Encoder = MP3EncoderService()
     private let transcriber = AppleOnDeviceTranscriber()
+    private let silenceTrimmer = SilenceTrimmerService()
 
     init(store: RecordingStoreActor, cloudSync: CloudSyncManager) {
         self.store = store
@@ -152,10 +159,40 @@ actor ExportEngine {
             outputURL: composedM4A
         )
 
-        progress?(0.30, "拼接完成，正在处理…")
-
-        // 2. 如需离线语音增强，执行 SpeechIsolationPipeline
         var workingAudioURL = composedM4A
+        var effectiveDuration = composedDuration
+        var silenceRemovedSeconds: TimeInterval = 0
+
+        // 2. 如需消除空白无说话部分，优先在增强/转码/转文字前执行，大幅缩小体积并提速转写
+        var trimmedTempURL: URL?
+        defer {
+            if let trimmedTempURL {
+                try? FileManager.default.removeItem(at: trimmedTempURL)
+            }
+        }
+
+        if request.removeSilence {
+            let tempTrimmed = StoragePaths.uniqueTempURL(prefix: "trimmed", fileExtension: "m4a")
+            trimmedTempURL = tempTrimmed
+            progress?(0.26, "正在检测并消除空白无说话部分…")
+            let trimResult = try await silenceTrimmer.trimSilence(
+                inputURL: composedM4A,
+                outputURL: tempTrimmed,
+                options: request.silenceTrimOptions
+            ) { subProgress in
+                progress?(0.26 + subProgress * 0.14, "正在消除空白无说话部分…")
+            }
+            guard trimResult.hasSpeech, let outputTrimmed = trimResult.outputURL else {
+                throw ExportError.allSilenceRemoved
+            }
+            workingAudioURL = outputTrimmed
+            effectiveDuration = trimResult.analysis.keptDuration
+            silenceRemovedSeconds = trimResult.analysis.removedDuration
+        }
+
+        progress?(0.40, "拼接完成，正在处理…")
+
+        // 3. 如需离线语音增强，执行 SpeechIsolationPipeline
         var enhancedTempURL: URL?
         defer {
             if let enhancedTempURL {
@@ -167,16 +204,16 @@ actor ExportEngine {
             let tempEnhanced = StoragePaths.uniqueTempURL(prefix: "enh", fileExtension: "m4a")
             enhancedTempURL = tempEnhanced
             let pipeline = SpeechIsolationPipeline.makeDefault()
-            progress?(0.35, "正在执行离线人声增强…")
+            progress?(0.42, "正在执行离线人声增强…")
             workingAudioURL = try await pipeline.processor.enhanceSpeech(
-                inputURL: composedM4A,
+                inputURL: workingAudioURL,
                 outputURL: tempEnhanced
             ) { subProgress in
-                progress?(0.35 + subProgress * 0.25, "正在执行离线人声增强…")
+                progress?(0.42 + subProgress * 0.20, "正在执行离线人声增强…")
             }
         }
 
-        // 3. 按目标格式输出
+        // 4. 按目标格式输出
         var generatedText: String?
         let fm = FileManager.default
         if fm.fileExists(atPath: finalURL.path) {
@@ -201,20 +238,20 @@ actor ExportEngine {
             }
 
         case .markdown, .txt:
-            progress?(0.60, "正在进行设备端离线语音转文字…")
+            progress?(0.62, "正在进行设备端离线语音转文字…")
             let transcriptSegments = try await transcriber.transcribe(
                 audioURL: workingAudioURL,
                 startDate: request.startDate,
                 localeID: request.localeID
             ) { subProgress in
-                progress?(0.60 + subProgress * 0.35, "离线转文字中 (\(Int(subProgress * 100))%)…")
+                progress?(0.62 + subProgress * 0.33, "离线转文字中 (\(Int(subProgress * 100))%)…")
             }
 
             let text = Self.formatTranscript(
                 title: request.title,
                 startDate: request.startDate,
                 endDate: request.endDate,
-                duration: composedDuration,
+                duration: effectiveDuration,
                 segments: transcriptSegments,
                 format: request.format,
                 includeAIPromptHeader: request.includeAIPromptHeader,
@@ -236,7 +273,7 @@ actor ExportEngine {
                 fileSize: fileSize,
                 sourceStartDate: request.startDate,
                 sourceEndDate: request.endDate,
-                duration: composedDuration,
+                duration: effectiveDuration,
                 enhancedSpeech: request.enhanceSpeech,
                 destination: request.destination
             )
@@ -249,9 +286,51 @@ actor ExportEngine {
             fileName: fileName,
             format: request.format,
             fileSize: fileSize,
-            duration: composedDuration,
+            duration: effectiveDuration,
+            silenceRemovedSeconds: silenceRemovedSeconds,
             savedItem: savedSnapshot,
             generatedText: generatedText
+        )
+    }
+
+    // MARK: - 导出前空白检测与试听辅助
+
+    func previewAnalyzeSilence(
+        segments: [SegmentSnapshot],
+        startDate: Date,
+        endDate: Date,
+        options: SilenceTrimOptions
+    ) async throws -> SilenceAnalysisResult {
+        let tempM4A = StoragePaths.uniqueTempURL(prefix: "sil_check", fileExtension: "m4a")
+        defer { try? FileManager.default.removeItem(at: tempM4A) }
+        _ = try await composeRange(
+            segments: segments,
+            startDate: startDate,
+            endDate: endDate,
+            outputURL: tempM4A
+        )
+        return try await silenceTrimmer.analyze(url: tempM4A, options: options)
+    }
+
+    func composeRangeRemovingSilence(
+        segments: [SegmentSnapshot],
+        startDate: Date,
+        endDate: Date,
+        options: SilenceTrimOptions,
+        outputURL: URL
+    ) async throws -> SilenceTrimResult {
+        let tempM4A = StoragePaths.uniqueTempURL(prefix: "sil_preview_src", fileExtension: "m4a")
+        defer { try? FileManager.default.removeItem(at: tempM4A) }
+        _ = try await composeRange(
+            segments: segments,
+            startDate: startDate,
+            endDate: endDate,
+            outputURL: tempM4A
+        )
+        return try await silenceTrimmer.trimSilence(
+            inputURL: tempM4A,
+            outputURL: outputURL,
+            options: options
         )
     }
 

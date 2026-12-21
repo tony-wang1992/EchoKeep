@@ -22,7 +22,18 @@
 6. **无 iCloud 权限零监听开销**：免费 7 天自签模式下不启动 `NWPathMonitor`。
 7. **瞬时电池状态读取**：仅在真正需要评估「仅充电时同步」时打开 `isBatteryMonitoringEnabled`，读完立刻恢复关闭。
 
-## 3. 锁屏可靠性保证
+## 3. 极低内存与防 Jetsam 架构（v1.0.1 强化）
+
+24 小时静默常驻后台的应用极易在打开相机、游戏或大型 App 时被 iOS Jetsam 机制回收。EchoKeep 在全链路执行了严格的内存控制：
+
+1. **流式零拷贝解码**：`SilenceTrimmerService`、`WaveformCacheManager` 与 `MP3EncoderService` 在读取 `CMSampleBuffer` 时均使用 `CMBlockBufferGetDataPointer` 零拷贝快路径（仅在非连续缓冲时复用单一 `scratchBuffer`），彻底避免循环内堆分配 `Data`。
+2. **逐帧 `autoreleasepool`**：所有 `AVAssetReader` 读取循环和 `AVAudioEngine.renderOffline` 循环均逐帧包裹 `autoreleasepool`，保证处理数小时长音频时内存保持一条直线。
+3. **`O(1)` 空间底噪估计**：`SilenceTrimmerService` 使用 97 桶 1 dB 直方图计算第 15 百分位环境底噪，替代全量数组排序拷贝。
+4. **波形缓存 LRU + 后台自动释放**：`WaveformCacheManager` 内存缓存上限为 **16 条**（< 80 KB）；`scenePhase` 切后台或触发 `didReceiveMemoryWarningNotification` 时立即清空内存缓存并清理过期临时文件；离开时间轴页或切换日期即释放非当天的波形数组。
+5. **延迟文件导出包装器**：`ExportFileDocument` 使用 `FileWrapper(url:options: [])`，防止系统文件选择器将数十 MB 音频一次性载入 RAM。
+6. **MP3 零拷贝写入**：使用 `mp3Buffer.prefix(Int(encodedBytes))` 直接写盘，杜绝每帧临时拷贝。
+
+## 4. 锁屏可靠性保证
 
 - 所有沙盒目录（含 `Recordings/`、`Database/`、`Exports/`）以及每段新建的 `.m4a` 文件均强制应用 `FileProtectionType.completeUntilFirstUserAuthentication`。
 - SwiftData 容器显式配置 `cloudKitDatabase: .none`，防止无 iCloud 权限自签包启动崩溃。

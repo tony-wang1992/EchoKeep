@@ -38,7 +38,8 @@ actor RecordingStoreActor {
         endDate: Date,
         duration: TimeInterval,
         fileSize: Int64,
-        syncStatus: SyncStatus
+        syncStatus: SyncStatus,
+        note: String? = nil
     ) throws -> SegmentSnapshot? {
         let descriptor = FetchDescriptor<RecordingSegment>(
             predicate: #Predicate { $0.id == id }
@@ -48,6 +49,9 @@ actor RecordingStoreActor {
         model.duration = max(0, duration)
         model.fileSize = max(0, fileSize)
         model.syncStatus = syncStatus
+        if let note {
+            model.note = note
+        }
         try modelContext.save()
         return model.snapshot()
     }

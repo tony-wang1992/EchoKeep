@@ -50,6 +50,27 @@ struct SettingsView: View {
                     Text("后台直写 .m4a 不跑任何实时 DSP/降噪，修改采样率或比特率将在下一切片自动生效。")
                 }
 
+                // 智能去静音（仅保留说话片段）
+                Section {
+                    Toggle("录制时自动只保留说话片段", isOn: $settings.keepSpeechOnlyWhileRecording)
+                        .onChange(of: settings.keepSpeechOnlyWhileRecording) { _, _ in
+                            coordinator.applyUpdatedRecordingConfig()
+                        }
+                    Toggle("导出时默认消除空白无说话部分", isOn: $settings.trimSilenceOnExportByDefault)
+                    Picker("去静音灵敏度", selection: $settings.silenceTrimSensitivityRaw) {
+                        ForEach(SilenceTrimSensitivity.allCases) { level in
+                            Text(level.rawValue).tag(level.rawValue)
+                        }
+                    }
+                    .onChange(of: settings.silenceTrimSensitivityRaw) { _, _ in
+                        coordinator.applyUpdatedRecordingConfig()
+                    }
+                } header: {
+                    Text("智能去静音（仅保留说话）")
+                } footer: {
+                    Text(settings.silenceTrimSensitivity.descriptionText + "。开启后在切片封存或导出阶段离线执行，不影响后台低功耗录音。")
+                }
+
                 // 通话打断自动恢复
                 Section("通话与第三方 App 打断恢复") {
                     Toggle("打断结束后自动退避重连", isOn: $settings.autoRecoverAfterInterruption)

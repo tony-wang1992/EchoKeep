@@ -47,6 +47,7 @@ jobs:
           APP="build/Build/Products/Release-iphoneos/EchoKeep.app"
           test -f "$APP/EchoKeep"
           lipo -info "$APP/EchoKeep"
+          /usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP/Info.plist"
           /usr/libexec/PlistBuddy -c "Print :UIBackgroundModes" "$APP/Info.plist"
           /usr/libexec/PlistBuddy -c "Print :NSMicrophoneUsageDescription" "$APP/Info.plist"
           /usr/libexec/PlistBuddy -c "Print :NSSpeechRecognitionUsageDescription" "$APP/Info.plist"
@@ -57,15 +58,15 @@ jobs:
           rm -rf Payload dist
           mkdir -p Payload dist
           cp -r build/Build/Products/Release-iphoneos/EchoKeep.app Payload/
-          zip -r dist/EchoKeep-v1.0.0.ipa Payload
-          (cd dist && shasum -a 256 EchoKeep-v1.0.0.ipa > SHA256SUMS.txt)
+          zip -r dist/EchoKeep-v1.0.1.ipa Payload
+          (cd dist && shasum -a 256 EchoKeep-v1.0.1.ipa > SHA256SUMS.txt)
           ls -lh dist/
           cat dist/SHA256SUMS.txt
 
       - name: Upload IPA artifact
         uses: actions/upload-artifact@v4
         with:
-          name: EchoKeep-v1.0.0-ipa
+          name: EchoKeep-v1.0.1-ipa
           path: |
-            dist/EchoKeep-v1.0.0.ipa
+            dist/EchoKeep-v1.0.1.ipa
             dist/SHA256SUMS.txt

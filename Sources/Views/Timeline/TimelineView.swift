@@ -15,6 +15,10 @@ struct RecordingTimelineView: View {
 
     @State private var isLoadingDay = false
     @State private var isAnalyzingMusic = false
+    @State private var isAnalyzingSilence = false
+    @State private var removeSilenceBeforeExport = false
+    @State private var silenceSensitivity: SilenceTrimSensitivity = .balanced
+    @State private var silenceAnalysis: SilenceAnalysisResult?
     @State private var statusMessage: String?
 
     @State private var previewPlayer: AVPlayer?
@@ -99,15 +103,24 @@ struct RecordingTimelineView: View {
             .task(id: "\(Formatters.dateYMD.string(from: selectedDate))_\(coordinator.timelineRefreshToken.uuidString)") {
                 await loadDayData()
             }
+            .onAppear {
+                removeSilenceBeforeExport = coordinator.settings.trimSilenceOnExportByDefault
+                silenceSensitivity = coordinator.settings.silenceTrimSensitivity
+            }
             .onDisappear {
                 stopPreview()
+                // 离开时间轴页即释放波形数组与临时分析对象（磁盘 .wf 缓存秒级恢复）
+                peaksBySegment.removeAll()
+                silenceAnalysis = nil
             }
             .sheet(isPresented: $showExportSheet) {
                 ExportSheetView(
                     coordinator: coordinator,
                     segments: recordingSegments,
                     initialStart: selectionStart,
-                    initialEnd: selectionEnd
+                    initialEnd: selectionEnd,
+                    initialRemoveSilence: removeSilenceBeforeExport,
+                    initialSilenceSensitivity: silenceSensitivity
                 )
             }
             .sheet(isPresented: $showDatePickerSheet) {
@@ -268,13 +281,65 @@ struct RecordingTimelineView: View {
                 .disabled(recordingSegments.isEmpty)
             }
 
+            // 导出前编辑：消除空白无说话部分
+            VStack(alignment: .leading, spacing: 8) {
+                Toggle(isOn: $removeSilenceBeforeExport) {
+                    Label("导出前消除空白无说话部分", systemImage: "scissors")
+                        .font(.caption.weight(.semibold))
+                }
+                .onChange(of: removeSilenceBeforeExport) { _, _ in
+                    silenceAnalysis = nil
+                }
+
+                if removeSilenceBeforeExport {
+                    HStack(spacing: 8) {
+                        Picker("灵敏度", selection: $silenceSensitivity) {
+                            ForEach(SilenceTrimSensitivity.allCases) { s in
+                                Text(s.shortName).tag(s)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        .onChange(of: silenceSensitivity) { _, _ in
+                            silenceAnalysis = nil
+                        }
+
+                        Button {
+                            Task { await analyzeSilenceInSelection() }
+                        } label: {
+                            if isAnalyzingSilence {
+                                ProgressView().controlSize(.small)
+                            } else {
+                                Text("检测空白")
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(isAnalyzingSilence || recordingSegments.isEmpty)
+                    }
+
+                    if let analysis = silenceAnalysis {
+                        let percent = Int((analysis.savedRatio * 100).rounded())
+                        Text(analysis.hasSpeech
+                             ? "原 \(Formatters.durationCompact(analysis.totalDuration)) → 保留说话 \(Formatters.durationCompact(analysis.keptDuration))（切除 \(Formatters.durationCompact(analysis.removedDuration)) 空白，节省 \(percent)%）"
+                             : "该选段内未检测到说话内容，可调高灵敏度后重试")
+                            .font(.caption2)
+                            .foregroundStyle(analysis.hasSpeech ? Color("AccentColor") : .orange)
+                    }
+                }
+            }
+            .padding(10)
+            .background(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(Color(.tertiarySystemGroupedBackground))
+            )
+
             Button {
                 stopPreview()
                 showExportSheet = true
             } label: {
                 HStack {
                     Image(systemName: "square.and.arrow.up.on.square.fill")
-                    Text("导出所选片段（M4A / MP3 / AI 文字稿）")
+                    Text(removeSilenceBeforeExport ? "去除空白并导出选段" : "导出所选片段（M4A / MP3 / AI 文字稿）")
                         .font(.subheadline.weight(.semibold))
                 }
                 .foregroundStyle(.white)
@@ -453,10 +518,10 @@ struct RecordingTimelineView: View {
             }
         }
 
-        // 按需异步加载波形缓存（优先命中磁盘 .wf 缓存）
-        var newPeaks = peaksBySegment
+        // 仅保留当前所选日期的波形峰值，避免切换多天后内存不断累积
+        var newPeaks: [UUID: [Float]] = [:]
         for seg in loadedSegments where seg.segmentType == .recording {
-            guard newPeaks[seg.id] == nil, let url = seg.localURL, seg.isLocalFilePresent else { continue }
+            guard let url = seg.localURL, seg.isLocalFilePresent else { continue }
             let peaks = await coordinator.waveformCache.peaks(for: seg, localURL: url)
             if !peaks.isEmpty {
                 newPeaks[seg.id] = peaks
@@ -493,6 +558,33 @@ struct RecordingTimelineView: View {
         await loadDayData()
     }
 
+    private func analyzeSilenceInSelection() async {
+        let overlapping = recordingSegments.filter { $0.endDate > selectionStart && $0.startDate < selectionEnd }
+        guard !overlapping.isEmpty else { return }
+
+        isAnalyzingSilence = true
+        statusMessage = "正在检测选段中的空白无说话部分…"
+        defer { isAnalyzingSilence = false }
+
+        do {
+            let result = try await coordinator.exportEngine.previewAnalyzeSilence(
+                segments: overlapping,
+                startDate: selectionStart,
+                endDate: selectionEnd,
+                options: silenceSensitivity.options
+            )
+            silenceAnalysis = result
+            if result.hasSpeech {
+                let pct = Int((result.savedRatio * 100).rounded())
+                statusMessage = "检测完成：预计切除 \(Formatters.durationCompact(result.removedDuration)) 空白（节省 \(pct)%）"
+            } else {
+                statusMessage = "检测完成：该选段未检测到说话内容"
+            }
+        } catch {
+            statusMessage = "空白检测失败：\(error.localizedDescription)"
+        }
+    }
+
     private func togglePreviewSelection() async {
         if isPreviewPlaying {
             stopPreview()
@@ -506,12 +598,27 @@ struct RecordingTimelineView: View {
 
         let previewURL = StoragePaths.uniqueTempURL(prefix: "preview", fileExtension: "m4a")
         do {
-            _ = try await coordinator.exportEngine.composeRange(
-                segments: overlapping,
-                startDate: selectionStart,
-                endDate: selectionEnd,
-                outputURL: previewURL
-            )
+            if removeSilenceBeforeExport {
+                let trimResult = try await coordinator.exportEngine.composeRangeRemovingSilence(
+                    segments: overlapping,
+                    startDate: selectionStart,
+                    endDate: selectionEnd,
+                    options: silenceSensitivity.options,
+                    outputURL: previewURL
+                )
+                silenceAnalysis = trimResult.analysis
+                guard trimResult.hasSpeech else {
+                    statusMessage = "该选段全部为空白无说话部分，无可试听内容"
+                    return
+                }
+            } else {
+                _ = try await coordinator.exportEngine.composeRange(
+                    segments: overlapping,
+                    startDate: selectionStart,
+                    endDate: selectionEnd,
+                    outputURL: previewURL
+                )
+            }
             previewTempURL = previewURL
             let player = AVPlayer(url: previewURL)
             previewPlayer = player

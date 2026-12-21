@@ -67,6 +67,7 @@ final class AudioCaptureEngine: @unchecked Sendable {
     private let engineQueue = DispatchQueue(label: "com.echokeep.audio.engine", qos: .utility)
     private let store: RecordingStoreActor
     private let isCloudAvailableProvider: @Sendable () -> Bool
+    private let silenceTrimmer = SilenceTrimmerService()
 
     private var activeRecorder: AVAudioRecorder?
     private var activeSegmentID: UUID?
@@ -529,17 +530,58 @@ final class AudioCaptureEngine: @unchecked Sendable {
         let store = self.store
         let syncStatus: SyncStatus = (markPendingIfCloud && isCloudAvailableProvider()) ? .pendingUpload : .localOnly
         let callback = self.onSegmentCompleted
+        let shouldTrimSilence = self.activeConfig?.keepSpeechOnly ?? false
+        let trimOptions = self.activeConfig?.silenceTrimOptions ?? .balanced
+        let trimmer = self.silenceTrimmer
 
         Task(priority: .utility) {
             defer {
                 self.endBackgroundTaskSafe(backgroundTaskID)
             }
-            let fileSize = StoragePaths.fileSizeBytes(at: url)
+            var fileSize = StoragePaths.fileSizeBytes(at: url)
             let approxDuration = max(0, endDate.timeIntervalSince(startDate))
             if fileSize == 0 {
                 try? await store.deleteSegment(id: segmentID)
                 return
             }
+
+            var segmentNote: String?
+
+            // 仅在录制前开启「仅保留说话片段」时，于切片封存阶段离线消除空白（录制期零额外发热）
+            if shouldTrimSilence {
+                let trimmedTempURL = StoragePaths.uniqueTempURL(prefix: "slice_trim", fileExtension: "m4a")
+                defer { try? FileManager.default.removeItem(at: trimmedTempURL) }
+                if let trimResult = try? await trimmer.trimSilence(
+                    inputURL: url,
+                    outputURL: trimmedTempURL,
+                    options: trimOptions
+                ) {
+                    if !trimResult.hasSpeech {
+                        // 整段空白无说话：直接删除音频与数据库记录，零空间占用且不上传云端
+                        try? FileManager.default.removeItem(at: url)
+                        try? await store.deleteSegment(id: segmentID)
+                        return
+                    }
+                    if trimResult.wasTrimmed,
+                       let producedURL = trimResult.outputURL,
+                       FileManager.default.fileExists(atPath: producedURL.path) {
+                        let fm = FileManager.default
+                        try? fm.removeItem(at: url)
+                        if (try? fm.moveItem(at: producedURL, to: url)) != nil {
+                            StoragePaths.applyBackgroundWritableProtection(to: url)
+                            try? fm.removeItem(at: StoragePaths.waveformCacheURL(for: segmentID))
+                            fileSize = StoragePaths.fileSizeBytes(at: url)
+                            let removedSecs = max(0, Int(trimResult.analysis.removedDuration.rounded()))
+                            let rmM = removedSecs / 60
+                            let rmS = removedSecs % 60
+                            segmentNote = rmM > 0
+                                ? "已切除空白 \(rmM)m \(String(format: "%02d", rmS))s"
+                                : "已切除空白 \(rmS)s"
+                        }
+                    }
+                }
+            }
+
             // 读取实际媒体时长作为最终权威值，失败时回退到墙钟差
             let asset = AVURLAsset(url: url)
             let measuredSeconds = (try? await asset.load(.duration).seconds) ?? approxDuration
@@ -550,7 +592,8 @@ final class AudioCaptureEngine: @unchecked Sendable {
                 endDate: endDate,
                 duration: finalDuration,
                 fileSize: fileSize,
-                syncStatus: syncStatus
+                syncStatus: syncStatus,
+                note: segmentNote
             ) {
                 callback?(finalized)
             }

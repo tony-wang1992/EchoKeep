@@ -39,12 +39,63 @@ enum AIPromptTemplate: String, CaseIterable, Identifiable, Codable, Sendable {
     }
 }
 
+/// 智能去静音（仅保留说话片段）参数。
+struct SilenceTrimOptions: Sendable, Equatable {
+    let thresholdDB: Float
+    let minSilenceSeconds: TimeInterval
+    let paddingSeconds: TimeInterval
+
+    static let balanced = SilenceTrimOptions(
+        thresholdDB: -38.0,
+        minSilenceSeconds: 2.0,
+        paddingSeconds: 0.35
+    )
+}
+
+/// 智能去静音灵敏度预设。
+enum SilenceTrimSensitivity: String, CaseIterable, Identifiable, Codable, Sendable {
+    case sensitive = "高灵敏度 (-44 dB)"
+    case balanced = "标准推荐 (-38 dB)"
+    case strict = "严格去空 (-32 dB)"
+
+    var id: String { rawValue }
+
+    var shortName: String {
+        switch self {
+        case .sensitive: return "高灵敏"
+        case .balanced: return "标准"
+        case .strict: return "严格"
+        }
+    }
+
+    var descriptionText: String {
+        switch self {
+        case .sensitive: return "轻声说话也会保留，停顿超过 2.5 秒视为无说话空白"
+        case .balanced: return "适合日常办公与会议，停顿超过 2.0 秒自动切除"
+        case .strict: return "仅保留较清晰近距离人声，停顿超过 1.5 秒立即切除"
+        }
+    }
+
+    var options: SilenceTrimOptions {
+        switch self {
+        case .sensitive:
+            return SilenceTrimOptions(thresholdDB: -44.0, minSilenceSeconds: 2.5, paddingSeconds: 0.40)
+        case .balanced:
+            return SilenceTrimOptions(thresholdDB: -38.0, minSilenceSeconds: 2.0, paddingSeconds: 0.35)
+        case .strict:
+            return SilenceTrimOptions(thresholdDB: -32.0, minSilenceSeconds: 1.5, paddingSeconds: 0.30)
+        }
+    }
+}
+
 /// 录音引擎启动配置快照（`Sendable`，可安全跨 actor 传递）。
 struct RecordingConfig: Sendable, Equatable {
     let sliceDurationMinutes: Int
     let sampleRate: Int
     let bitRate: Int
     let autoRecoverAfterInterruption: Bool
+    let keepSpeechOnly: Bool
+    let silenceTrimOptions: SilenceTrimOptions
 
     var sliceDurationSeconds: TimeInterval {
         TimeInterval(max(1, sliceDurationMinutes) * 60)
@@ -83,6 +134,9 @@ final class AppSettings {
         static let aiPromptTemplateRaw = "ek.aiPromptTemplateRaw"
         static let customAIPrompt = "ek.customAIPrompt"
         static let wasRecordingBeforeTermination = "ek.wasRecordingBeforeTermination"
+        static let keepSpeechOnlyWhileRecording = "ek.keepSpeechOnlyWhileRecording"
+        static let silenceTrimSensitivityRaw = "ek.silenceTrimSensitivityRaw"
+        static let trimSilenceOnExportByDefault = "ek.trimSilenceOnExportByDefault"
     }
 
     static let sliceDurationOptions: [Int] = [15, 30, 60]
@@ -149,6 +203,29 @@ final class AppSettings {
         didSet { defaults.set(wasRecordingBeforeTermination, forKey: Keys.wasRecordingBeforeTermination) }
     }
 
+    /// 录制前开关：切片封存时自动切除空白无说话部分（纯静音切片直接删除，录制期零额外发热）。
+    var keepSpeechOnlyWhileRecording: Bool {
+        didSet { defaults.set(keepSpeechOnlyWhileRecording, forKey: Keys.keepSpeechOnlyWhileRecording) }
+    }
+
+    var silenceTrimSensitivityRaw: String {
+        didSet { defaults.set(silenceTrimSensitivityRaw, forKey: Keys.silenceTrimSensitivityRaw) }
+    }
+
+    /// 导出时默认是否自动消除空白无说话区间。
+    var trimSilenceOnExportByDefault: Bool {
+        didSet { defaults.set(trimSilenceOnExportByDefault, forKey: Keys.trimSilenceOnExportByDefault) }
+    }
+
+    var silenceTrimSensitivity: SilenceTrimSensitivity {
+        get { SilenceTrimSensitivity(rawValue: silenceTrimSensitivityRaw) ?? .balanced }
+        set { silenceTrimSensitivityRaw = newValue.rawValue }
+    }
+
+    var silenceTrimOptions: SilenceTrimOptions {
+        silenceTrimSensitivity.options
+    }
+
     var aiPromptTemplate: AIPromptTemplate {
         get { AIPromptTemplate(rawValue: aiPromptTemplateRaw) ?? .meetingMinutes }
         set { aiPromptTemplateRaw = newValue.rawValue }
@@ -179,7 +256,9 @@ final class AppSettings {
             sliceDurationMinutes: sliceDurationMinutes,
             sampleRate: sampleRate,
             bitRate: bitRate,
-            autoRecoverAfterInterruption: autoRecoverAfterInterruption
+            autoRecoverAfterInterruption: autoRecoverAfterInterruption,
+            keepSpeechOnly: keepSpeechOnlyWhileRecording,
+            silenceTrimOptions: silenceTrimOptions
         )
     }
 
@@ -238,5 +317,8 @@ final class AppSettings {
         self.aiPromptTemplateRaw = defaults.string(forKey: Keys.aiPromptTemplateRaw) ?? AIPromptTemplate.meetingMinutes.rawValue
         self.customAIPrompt = defaults.string(forKey: Keys.customAIPrompt) ?? ""
         self.wasRecordingBeforeTermination = defaults.bool(forKey: Keys.wasRecordingBeforeTermination)
+        self.keepSpeechOnlyWhileRecording = defaults.bool(forKey: Keys.keepSpeechOnlyWhileRecording)
+        self.silenceTrimSensitivityRaw = defaults.string(forKey: Keys.silenceTrimSensitivityRaw) ?? SilenceTrimSensitivity.balanced.rawValue
+        self.trimSilenceOnExportByDefault = defaults.bool(forKey: Keys.trimSilenceOnExportByDefault)
     }
 }

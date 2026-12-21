@@ -25,7 +25,8 @@ struct ExportFileDocument: FileDocument {
         guard let fileURL else {
             throw CocoaError(.fileNoSuchFile)
         }
-        return try FileWrapper(url: fileURL, options: .immediate)
+        // 使用延迟读取避免 .fileExporter 将数十 MB 音频一次性载入内存
+        return try FileWrapper(url: fileURL, options: [])
     }
 
     static func contentType(for format: ExportFormat) -> UTType {

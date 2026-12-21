@@ -1,0 +1,593 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>EchoKeep — 极低功耗全天候 iOS 后台录音工具</title>
+  <meta name="description" content="EchoKeep 是一款面向个人自签长期日常使用的 iOS 17+ 极低功耗、极低内存全天候后台录音工具。支持智能仅保留说话片段、通话打断四重自动恢复、音乐共存、iCloud 容错与 DeepSeek / 豆包 / 元宝 / Gemini 兼容导出。" />
+  <link rel="icon" type="image/png" href="assets/AppIcon.png" />
+  <style>
+    :root {
+      --bg: #07090b;
+      --surface: #11151a;
+      --surface-2: #181e25;
+      --border: rgba(255, 255, 255, 0.08);
+      --text: #f3f6f9;
+      --muted: #98a4b3;
+      --accent: #3ddaa0;
+      --accent-dim: rgba(61, 218, 160, 0.14);
+      --red: #ff4b3a;
+      --blue: #1a8dff;
+      --orange: #ff9f43;
+      --purple: #b07cff;
+      --yellow: #ffd166;
+      --radius: 20px;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html { scroll-behavior: smooth; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+      background:
+        radial-gradient(900px 420px at 15% -10%, rgba(26, 141, 255, 0.15), transparent 60%),
+        radial-gradient(900px 480px at 85% 0%, rgba(61, 218, 160, 0.12), transparent 60%),
+        var(--bg);
+      color: var(--text);
+      line-height: 1.6;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    a { color: inherit; text-decoration: none; }
+    .container { max-width: 1120px; margin: 0 auto; padding: 0 22px; }
+
+    /* Nav */
+    nav {
+      position: sticky; top: 0; z-index: 40;
+      backdrop-filter: blur(18px);
+      background: rgba(7, 9, 11, 0.78);
+      border-bottom: 1px solid var(--border);
+    }
+    .nav-inner {
+      display: flex; align-items: center; justify-content: space-between;
+      height: 62px;
+    }
+    .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 1.05rem; }
+    .brand img { width: 30px; height: 30px; border-radius: 8px; }
+    .nav-links { display: flex; align-items: center; gap: 22px; font-size: 0.92rem; color: var(--muted); }
+    .nav-links a:hover { color: var(--text); }
+    .nav-cta {
+      background: var(--accent); color: #052016 !important;
+      padding: 7px 14px; border-radius: 999px; font-weight: 600;
+    }
+
+    /* Hero */
+    .hero {
+      padding: 68px 0 48px;
+      display: grid; grid-template-columns: 1.15fr 0.85fr; gap: 42px; align-items: center;
+    }
+    .pill {
+      display: inline-flex; align-items: center; gap: 8px;
+      padding: 6px 12px; border-radius: 999px;
+      border: 1px solid rgba(61, 218, 160, 0.35);
+      background: var(--accent-dim); color: var(--accent);
+      font-size: 0.82rem; font-weight: 600; margin-bottom: 18px;
+    }
+    .hero-head { display: flex; align-items: center; gap: 18px; margin-bottom: 18px; }
+    .hero-icon {
+      width: 84px; height: 84px; border-radius: 22px;
+      box-shadow: 0 20px 50px rgba(0,0,0,0.6), 0 0 0 1px rgba(255,255,255,0.12);
+    }
+    h1 { font-size: clamp(2.1rem, 4.2vw, 3.25rem); line-height: 1.12; letter-spacing: -0.02em; }
+    .hero-desc { color: var(--muted); font-size: 1.04rem; max-width: 560px; margin-bottom: 26px; }
+    .cta-row { display: flex; flex-wrap: wrap; gap: 12px; margin-bottom: 24px; }
+    .btn {
+      display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+      padding: 13px 22px; border-radius: 14px; font-weight: 600; font-size: 0.96rem;
+      transition: transform 0.15s ease, opacity 0.15s ease;
+      cursor: pointer; border: none;
+    }
+    .btn:hover { transform: translateY(-1px); opacity: 0.94; }
+    .btn-primary { background: var(--accent); color: #041d14; }
+    .btn-secondary { background: var(--surface-2); color: var(--text); border: 1px solid var(--border); }
+
+    .metrics {
+      display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px;
+      margin-top: 10px;
+    }
+    .metric {
+      background: var(--surface); border: 1px solid var(--border);
+      border-radius: 14px; padding: 12px;
+    }
+    .metric strong { display: block; font-size: 1.15rem; color: var(--text); font-variant-numeric: tabular-nums; }
+    .metric span { font-size: 0.76rem; color: var(--muted); }
+
+    /* Interactive iPhone Simulator */
+    .phone-wrap { display: flex; justify-content: center; }
+    .iphone {
+      width: 318px;
+      background: #0d1014;
+      border-radius: 46px;
+      padding: 12px;
+      box-shadow: 0 32px 90px rgba(0, 0, 0, 0.75), 0 0 0 2px rgba(255,255,255,0.14);
+      position: relative;
+    }
+    .iphone-screen {
+      background: #090b0f;
+      border-radius: 36px;
+      overflow: hidden;
+      height: 600px;
+      display: flex;
+      flex-direction: column;
+      border: 1px solid rgba(255,255,255,0.06);
+    }
+    .island {
+      width: 96px; height: 24px; background: #000;
+      border-radius: 999px; margin: 10px auto 6px;
+      display: flex; align-items: center; justify-content: flex-end; padding-right: 9px;
+    }
+    .island-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 8px var(--accent); }
+    .screen-body { flex: 1; padding: 10px 14px; overflow-y: auto; }
+    .screen-title { font-size: 1.25rem; font-weight: 700; margin-bottom: 10px; }
+    .tab-bar {
+      display: grid; grid-template-columns: repeat(4, 1fr);
+      background: rgba(18, 22, 28, 0.96);
+      border-top: 1px solid var(--border);
+      padding: 8px 4px 12px;
+    }
+    .tab-btn {
+      background: none; border: none; color: var(--muted);
+      font-size: 0.68rem; display: flex; flex-direction: column; align-items: center; gap: 3px;
+      cursor: pointer; padding: 2px;
+    }
+    .tab-btn.active { color: var(--accent); font-weight: 600; }
+    .tab-pane { display: none; }
+    .tab-pane.active { display: block; }
+
+    .sim-card {
+      background: #141920; border: 1px solid var(--border);
+      border-radius: 16px; padding: 12px; margin-bottom: 10px;
+    }
+    .ring-box { display: flex; flex-direction: column; align-items: center; padding: 14px 8px; }
+    .ring {
+      width: 112px; height: 112px; border-radius: 50%;
+      border: 7px solid rgba(61,218,160,0.2);
+      border-top-color: var(--accent); border-right-color: var(--accent);
+      display: flex; flex-direction: column; align-items: center; justify-content: center;
+      margin-bottom: 8px;
+    }
+    .ring .big { font-size: 0.85rem; font-weight: 700; margin-top: 4px; }
+    .sim-grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 10px; }
+    .sim-kv small { color: var(--muted); font-size: 0.65rem; display: block; }
+    .sim-kv b { font-size: 0.95rem; font-variant-numeric: tabular-nums; }
+    .toggle-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    .switch {
+      width: 40px; height: 22px; border-radius: 999px;
+      background: #2b333d; position: relative; cursor: pointer; flex-shrink: 0;
+      transition: background 0.18s ease; border: none;
+    }
+    .switch::after {
+      content: ""; width: 18px; height: 18px; border-radius: 50%; background: #fff;
+      position: absolute; top: 2px; left: 2px; transition: transform 0.18s ease;
+    }
+    .switch.on { background: var(--accent); }
+    .switch.on::after { transform: translateX(18px); }
+    .wave-bars {
+      display: flex; align-items: center; gap: 2px; height: 54px;
+      padding: 6px; background: #0e1217; border-radius: 10px; margin: 8px 0;
+      overflow: hidden;
+    }
+    .bar { flex: 1; border-radius: 2px; background: var(--accent); transition: all 0.25s ease; }
+    .bar.silent { background: rgba(152, 164, 179, 0.25); height: 10% !important; }
+    .bar.removed { width: 0 !important; flex: 0 !important; opacity: 0; margin: 0; }
+    .bar.gap { background: var(--orange); }
+    .sim-badge {
+      display: inline-block; padding: 3px 8px; border-radius: 999px;
+      font-size: 0.64rem; background: var(--accent-dim); color: var(--accent);
+      font-weight: 600;
+    }
+    .sim-btn {
+      width: 100%; border: none; border-radius: 12px; padding: 10px;
+      background: var(--accent); color: #052016; font-weight: 700; font-size: 0.82rem;
+      cursor: pointer;
+    }
+    .sim-btn.stop { background: rgba(255, 75, 58, 0.88); color: #fff; }
+    .log-item { padding: 7px 0; border-bottom: 1px solid var(--border); font-size: 0.72rem; }
+    .log-item:last-child { border-bottom: none; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+
+    /* Sections */
+    section { padding: 48px 0; }
+    .sec-head { margin-bottom: 26px; }
+    .sec-head h2 { font-size: 1.85rem; margin-bottom: 8px; letter-spacing: -0.015em; }
+    .sec-head p { color: var(--muted); max-width: 680px; }
+
+    .cards { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; }
+    .card {
+      background: var(--surface); border: 1px solid var(--border);
+      border-radius: var(--radius); padding: 22px;
+    }
+    .card .icon {
+      width: 40px; height: 40px; border-radius: 12px;
+      display: flex; align-items: center; justify-content: center;
+      font-size: 1.2rem; margin-bottom: 12px; background: var(--surface-2);
+    }
+    .card h3 { font-size: 1.05rem; margin-bottom: 8px; }
+    .card p { font-size: 0.9rem; color: var(--muted); }
+
+    /* Download & Checksum */
+    .download-box {
+      background: linear-gradient(135deg, rgba(61,218,160,0.09), rgba(26,141,255,0.08));
+      border: 1px solid rgba(61,218,160,0.28);
+      border-radius: 24px; padding: 28px;
+      display: grid; grid-template-columns: 1.2fr 0.8fr; gap: 24px; align-items: center;
+    }
+    .hash-box {
+      background: #0b0e12; border: 1px solid var(--border);
+      border-radius: 12px; padding: 12px 14px; margin-top: 12px;
+      font-size: 0.78rem; color: var(--muted); word-break: break-all;
+    }
+    .copy-btn {
+      margin-top: 8px; padding: 6px 12px; font-size: 0.78rem;
+      border-radius: 8px; border: 1px solid var(--border);
+      background: var(--surface-2); color: var(--text); cursor: pointer;
+    }
+
+    table {
+      width: 100%; border-collapse: collapse; margin-top: 16px;
+      background: var(--surface); border-radius: 16px; overflow: hidden;
+      border: 1px solid var(--border);
+    }
+    th, td { padding: 12px 16px; text-align: left; border-bottom: 1px solid var(--border); font-size: 0.9rem; }
+    th { color: var(--muted); font-weight: 600; background: var(--surface-2); }
+    tr:last-child td { border-bottom: none; }
+
+    footer {
+      border-top: 1px solid var(--border);
+      padding: 28px 0 46px; color: var(--muted); font-size: 0.86rem;
+      display: flex; justify-content: space-between; flex-wrap: wrap; gap: 12px;
+    }
+
+    @media (max-width: 900px) {
+      .hero, .download-box { grid-template-columns: 1fr; }
+      .cards { grid-template-columns: 1fr 1fr; }
+      .metrics { grid-template-columns: 1fr 1fr; }
+      .nav-links { gap: 12px; font-size: 0.84rem; }
+      .nav-links a.hide-sm { display: none; }
+    }
+    @media (max-width: 580px) {
+      .cards { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <nav>
+    <div class="container nav-inner">
+      <a class="brand" href="#">
+        <img src="assets/AppIcon.png" alt="EchoKeep" />
+        <span>EchoKeep</span>
+      </a>
+      <div class="nav-links">
+        <a class="hide-sm" href="#preview">交互预览</a>
+        <a class="hide-sm" href="#features">核心架构</a>
+        <a href="#download">下载安装</a>
+        <a class="hide-sm" href="#changelog">更新日志</a>
+        <a class="nav-cta" href="https://github.com/tony-wang1992/EchoKeep">GitHub 源码</a>
+      </div>
+    </div>
+  </nav>
+
+  <header class="container hero">
+    <div>
+      <div class="pill">🚀 v1.0.1 发布 · 仅保留说话片段 + 极低内存优化</div>
+      <div class="hero-head">
+        <img class="hero-icon" src="assets/AppIcon.png" alt="EchoKeep AppIcon" />
+        <div>
+          <h1>EchoKeep</h1>
+          <p style="color: var(--accent); font-weight: 600;">极低功耗 · 全天候后台 iOS 录音工具</p>
+        </div>
+      </div>
+      <p class="hero-desc">
+        专为个人自签长期日常使用打造的 iOS 17+ 开源录音 App。全程硬件 AAC 直写、后台零 UI 开销、四重通话打断自动恢复、智能消除空白无说话部分，并原生兼容 DeepSeek / 豆包 / 元宝 / Gemini。
+      </p>
+      <div class="cta-row">
+        <a class="btn btn-primary" href="https://github.com/tony-wang1992/EchoKeep/releases/latest/download/EchoKeep-v1.0.1.ipa">
+          ⬇ 下载 v1.0.1 IPA
+        </a>
+        <a class="btn btn-secondary" href="https://github.com/tony-wang1992/EchoKeep/releases/latest">
+          📦 发布页与源码
+        </a>
+      </div>
+      <div class="metrics">
+        <div class="metric"><strong>11–14 MB</strong><span>每小时录音体积</span></div>
+        <div class="metric"><strong>16 kHz</strong><span>单声道硬件 AAC</span></div>
+        <div class="metric"><strong>O(1) 内存</strong><span>直方图底噪去空白</span></div>
+        <div class="metric"><strong>4 重恢复</strong><span>电话/微信打断自愈</span></div>
+      </div>
+    </div>
+
+    <!-- Interactive 4-Tab iPhone Preview -->
+    <div class="phone-wrap" id="preview">
+      <div class="iphone" aria-label="EchoKeep 交互预览">
+        <div class="iphone-screen">
+          <div class="island"><span class="island-dot"></span></div>
+          <div class="screen-body">
+            <!-- Tab 1: Record -->
+            <div class="tab-pane active" id="pane-record">
+              <div class="screen-title">EchoKeep</div>
+              <div class="sim-card ring-box">
+                <div class="ring">
+                  <span style="font-size:1.35rem">🎙️</span>
+                  <span class="big" id="sim-rec-status">录音中</span>
+                </div>
+                <span style="font-size:0.68rem;color:var(--muted);text-align:center">硬件 AAC 直写 · 切后台零 UI 刷新</span>
+              </div>
+              <div class="sim-grid2">
+                <div class="sim-card sim-kv"><small>今日已录</small><b>06:42:18</b></div>
+                <div class="sim-card sim-kv"><small>当前切片</small><b>14:22 / 30m</b></div>
+              </div>
+              <div class="sim-card">
+                <div class="toggle-row">
+                  <div>
+                    <div style="font-size:0.78rem;font-weight:700">仅保留说话片段</div>
+                    <div style="font-size:0.64rem;color:var(--muted)" id="sim-rec-hint">已开启：切片封存时自动删除空白</div>
+                  </div>
+                  <button class="switch on" id="sim-rec-toggle" aria-label="切换仅保留说话片段"></button>
+                </div>
+              </div>
+              <button class="sim-btn stop" id="sim-rec-btn">停止录音并封存切片</button>
+            </div>
+
+            <!-- Tab 2: Timeline -->
+            <div class="tab-pane" id="pane-timeline">
+              <div class="screen-title">时间轴</div>
+              <div class="sim-card">
+                <div style="display:flex;justify-content:space-between;font-size:0.74rem;margin-bottom:4px">
+                  <b>2026-12-21</b><span style="color:var(--muted)">12 切片 · 中断 1 次</span>
+                </div>
+                <div class="wave-bars" id="sim-wave"></div>
+                <div class="toggle-row" style="margin-top:8px">
+                  <span style="font-size:0.73rem;font-weight:600">✂️ 导出前消除空白</span>
+                  <button class="switch" id="sim-trim-toggle" aria-label="预览消除空白"></button>
+                </div>
+                <div id="sim-trim-stats" style="font-size:0.67rem;color:var(--accent);margin-top:6px">
+                  点击开关体验实时消除空白无说话部分
+                </div>
+              </div>
+              <div class="sim-card" style="font-size:0.72rem">
+                <div style="font-weight:700;margin-bottom:4px">打断空窗与书签</div>
+                <div style="color:var(--orange)">● 11:04:12 → 11:05:08 · 微信语音打断自动恢复</div>
+                <div style="color:var(--yellow);margin-top:4px">● 14:22:30 · 书签：产品需求确认</div>
+              </div>
+              <button class="sim-btn" id="sim-export-btn">导出 M4A / MP3 / AI 文字稿</button>
+            </div>
+
+            <!-- Tab 3: Exports -->
+            <div class="tab-pane" id="pane-exports">
+              <div class="screen-title">已导出</div>
+              <div class="sim-card">
+                <div style="display:flex;justify-content:space-between;align-items:center">
+                  <div>
+                    <div style="font-size:0.78rem;font-weight:700">周会纪要_1400-1500.md</div>
+                    <div style="font-size:0.64rem;color:var(--muted)">MD · 已切除空白 19m 40s</div>
+                  </div>
+                  <span class="sim-badge">AI 就绪</span>
+                </div>
+                <div style="margin-top:8px;padding:8px;background:#0e1217;border-radius:8px;font-size:0.64rem;color:var(--muted)" class="mono">
+                  &gt; 请整理为会议纪要与待办...<br/>
+                  [14:02:11] 本周先上线 v1.0.1 去静音<br/>
+                  [14:15:48] 内存缓存上限收紧至 16 条
+                </div>
+              </div>
+              <div class="sim-card">
+                <div style="font-size:0.78rem;font-weight:700">客户沟通_1030-1120.m4a</div>
+                <div style="font-size:0.64rem;color:var(--muted)">M4A · 4.8 MB · 人声增强 + 去空白</div>
+              </div>
+              <div class="sim-card">
+                <div style="font-size:0.78rem;font-weight:700">灵感复盘_2215-2240.mp3</div>
+                <div style="font-size:0.64rem;color:var(--muted)">MP3 (LAME) · 全平台 100% 兼容</div>
+              </div>
+            </div>
+
+            <!-- Tab 4: Settings -->
+            <div class="tab-pane" id="pane-settings">
+              <div class="screen-title">设置</div>
+              <div class="sim-card">
+                <div class="log-item"><b>切片时长</b><span style="float:right;color:var(--muted)">30 分钟</span></div>
+                <div class="log-item"><b>采样率 / 比特率</b><span style="float:right;color:var(--muted)">16kHz / 24kbps</span></div>
+                <div class="log-item"><b>智能去静音灵敏度</b><span style="float:right;color:var(--accent)">标准 -38 dB</span></div>
+                <div class="log-item"><b>波形内存上限</b><span style="float:right;color:var(--accent)">16 条 LRU</span></div>
+              </div>
+              <div class="sim-card">
+                <div class="log-item"><b>iCloud 模式</b><span style="float:right;color:var(--muted)">纯本地已降级</span></div>
+                <div class="log-item"><b>离线转文字语言</b><span style="float:right;color:var(--muted)">zh-CN</span></div>
+                <div class="log-item"><b>版本</b><span style="float:right;color:var(--accent)">v1.0.1 (2)</span></div>
+              </div>
+            </div>
+          </div>
+
+          <div class="tab-bar">
+            <button class="tab-btn active" data-tab="record"><span>◉</span>录制</button>
+            <button class="tab-btn" data-tab="timeline"><span>⫠</span>时间轴</button>
+            <button class="tab-btn" data-tab="exports"><span>▤</span>已导出</button>
+            <button class="tab-btn" data-tab="settings"><span>⚙</span>设置</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <section class="container" id="features">
+    <div class="sec-head">
+      <h2>核心设计与工程亮点</h2>
+      <p>围绕「稳定性与不丢录音 &gt; 极致省电与低发热 &gt; 极低内存防 Jetsam &gt; 通话打断自动恢复 &gt; AI 灵活导出」五大原则构建。</p>
+    </div>
+    <div class="cards">
+      <div class="card">
+        <div class="icon">✂️</div>
+        <h3>智能仅保留说话（v1.0.1）</h3>
+        <p>支持<b>录制前开启</b>（切片封存后自动切除空白，纯静音切片直接删除且不传云端）与<b>导出前编辑</b>（检测空白、试听去空效果、3 档灵敏度调节）。</p>
+      </div>
+      <div class="card">
+        <div class="icon">🧠</div>
+        <h3>极低内存防 Jetsam</h3>
+        <p>零拷贝 `CMBlockBufferGetDataPointer` 读取、逐帧 `autoreleasepool`、97 桶 `O(1)` 内存直方图底噪估计、波形缓存 LRU 上限 16 条，切后台或低内存告警立即释放缓存。</p>
+      </div>
+      <div class="card">
+        <div class="icon">🔋</div>
+        <h3>硬件 AAC + 后台零 UI</h3>
+        <p>全程使用 `AVAudioRecorder` 硬件编码直写 `.m4a`（默认 16kHz / 单声道 / 24kbps），严禁后台常驻 PCM 回调；切后台立刻关闭分贝采样与计时器。</p>
+      </div>
+      <div class="card">
+        <div class="icon">📞</div>
+        <h3>四重通话打断自动恢复</h3>
+        <p>融合 `interruptionNotification`（不依赖 `shouldResume` 退避重连）、`CXCallObserver` 通话监听、`routeChangeNotification` 与 `mediaServicesWereResetNotification`。</p>
+      </div>
+      <div class="card">
+        <div class="icon">🎵</div>
+        <h3>音乐共存与离线人声增强</h3>
+        <p>`.mixWithOthers` 不打断 Apple Music / 网易云 / QQ 音乐；导出可选 `SoundAnalysis` 音乐打标、`AVAudioEngine` 离线带通滤波与 CoreML 模型插槽。</p>
+      </div>
+      <div class="card">
+        <div class="icon">🤖</div>
+        <h3>全格式导出兼容主流 AI</h3>
+        <p>`AVMutableComposition` 跨切片无缝拼接输出 M4A / MP3（LAME） / AI 总结稿 `.md`（50 秒分段全离线 `SFSpeechRecognizer`），超过 50 MB 自动拆分提示。</p>
+      </div>
+    </div>
+  </section>
+
+  <section class="container" id="download">
+    <div class="download-box">
+      <div>
+        <h2 style="font-size:1.7rem;margin-bottom:8px">下载 EchoKeep v1.0.1</h2>
+        <p style="color:var(--muted);font-size:0.95rem;margin-bottom:16px">
+          未签名 Release IPA（`arm64` / iOS 17.0+），由 GitHub Actions `macos-15`（Xcode 16.4）自动编译，内置 `LAME-xcframework 3.100.3` 与定制 AppIcon。
+        </p>
+        <div class="cta-row" style="margin-bottom:8px">
+          <a class="btn btn-primary" href="https://github.com/tony-wang1992/EchoKeep/releases/latest/download/EchoKeep-v1.0.1.ipa">⬇ 直接下载 IPA</a>
+          <a class="btn btn-secondary" href="https://github.com/tony-wang1992/EchoKeep/releases/latest/download/SHA256SUMS.txt">校验文件 SHA256SUMS</a>
+          <a class="btn btn-secondary" href="https://github.com/tony-wang1992/EchoKeep/archive/refs/tags/v1.0.1.zip">源码 ZIP</a>
+        </div>
+        <div class="hash-box mono">
+          <div style="color:var(--text);margin-bottom:4px">SHA-256（<span id="ipa-size">__IPA_SIZE__</span>）</div>
+          <div id="ipa-sha">__IPA_SHA256__</div>
+        </div>
+        <button class="copy-btn" id="copy-sha">复制 SHA-256</button>
+      </div>
+      <div>
+        <table style="margin-top:0">
+          <tr><th>项目</th><th>信息</th></tr>
+          <tr><td>版本</td><td>v1.0.1 (Build 2)</td></tr>
+          <tr><td>最低系统</td><td>iOS 17.0+</td></tr>
+          <tr><td>Bundle ID</td><td class="mono">com.personal.echokeep</td></tr>
+          <tr><td>后台模式</td><td class="mono">audio</td></tr>
+          <tr><td>签名模式</td><td>免费 7 天自签 / 付费 iCloud 双配置</td></tr>
+          <tr><td>开源协议</td><td>MIT License</td></tr>
+        </table>
+      </div>
+    </div>
+
+    <table>
+      <tr><th>安装方式</th><th>适用人群</th><th>简要说明</th></tr>
+      <tr><td>SideStore / AltStore</td><td>免费 Apple ID 自签用户</td><td>导入 IPA 自动续签，默认纯本地模式无报错</td></tr>
+      <tr><td>TrollStore</td><td>支持的 iOS 版本</td><td>永久签名安装，稳定度最佳</td></tr>
+      <tr><td>Xcode 源码编译</td><td>付费开发者账号 / iCloud 用户</td><td>执行 `xcodegen generate`，切换 `EchoKeep-iCloud` Scheme 开启自动云同步</td></tr>
+    </table>
+  </section>
+
+  <section class="container" id="changelog">
+    <div class="sec-head">
+      <h2>版本更新记录</h2>
+    </div>
+    <div class="card">
+      <h3 style="color:var(--accent)">v1.0.1 · 2026-12-21（当前最新）</h3>
+      <p style="margin-top:8px">
+        • 新增 `SilenceTrimmerService` 智能仅保留说话片段引擎（录制前可选开关 + 导出前检测/试听/消除空白 + 3 档灵敏度）。<br/>
+        • 全面内存优化：零拷贝 `CMBlockBufferGetDataPointer`、`autoreleasepool`、97 桶 `O(1)` 底噪直方图、LRU 波形缓存 16 条上限、后台与低内存告警自动清空内存缓存、`ExportFileDocument` 延迟读盘。<br/>
+        • 完善开源仓库规范（MIT License / CHANGELOG / CONTRIBUTING / Issue 模板）并上线 GitHub Pages 网页预览与下载站。
+      </p>
+      <h3 style="margin-top:18px">v1.0.0 · 2026-12-21</h3>
+      <p style="margin-top:8px">
+        • 首个可用版本：硬件 AAC 全天候后台录音、15/30/60 分钟无缝切片、四重通话打断自动恢复、音乐共存、iCloud 双模式降级、M4A / MP3 / 离线 Markdown 转文字导出与定制图标。
+      </p>
+    </div>
+  </section>
+
+  <footer class="container">
+    <span>© 2026 EchoKeep · MIT License · tony-wang1992</span>
+    <span>
+      <a href="https://github.com/tony-wang1992/EchoKeep">GitHub 仓库</a> ·
+      <a href="https://github.com/tony-wang1992/EchoKeep/releases">全部版本</a> ·
+      <a href="https://github.com/tony-wang1992/EchoKeep/issues">问题反馈</a>
+    </span>
+  </footer>
+
+  <script>
+    // 4-Tab Simulator
+    document.querySelectorAll('.tab-btn').forEach(btn => {
+      btn.addEventListener('click', () => {
+        document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+        document.querySelectorAll('.tab-pane').forEach(p => p.classList.remove('active'));
+        btn.classList.add('active');
+        document.getElementById('pane-' + btn.dataset.tab).classList.add('active');
+      });
+    });
+
+    // Record tab simulation
+    const recToggle = document.getElementById('sim-rec-toggle');
+    const recHint = document.getElementById('sim-rec-hint');
+    recToggle.addEventListener('click', () => {
+      recToggle.classList.toggle('on');
+      recHint.textContent = recToggle.classList.contains('on')
+        ? '已开启：切片封存时自动删除空白'
+        : '关闭：完整保留全时段原始录音';
+    });
+
+    const recBtn = document.getElementById('sim-rec-btn');
+    const recStatus = document.getElementById('sim-rec-status');
+    recBtn.addEventListener('click', () => {
+      const stopping = recBtn.classList.toggle('stop');
+      recBtn.textContent = stopping ? '停止录音并封存切片' : '开始全天候后台录音';
+      recStatus.textContent = stopping ? '录音中' : '已暂停';
+    });
+
+    // Timeline waveform + live silence trim simulator
+    const wavePattern = [
+      45, 72, 88, 56, 32, 0, 0, 0, 0, 0, 0,
+      62, 92, 74, 40, 0, 0, 0, -1, -1, 0, 0,
+      54, 80, 68, 95, 58, 0, 0, 0, 0, 0,
+      46, 78, 60, 0, 0, 0, 0, 82, 65, 38
+    ];
+    const waveEl = document.getElementById('sim-wave');
+    wavePattern.forEach(v => {
+      const bar = document.createElement('div');
+      bar.className = 'bar';
+      if (v === 0) { bar.classList.add('silent'); bar.style.height = '10%'; }
+      else if (v === -1) { bar.classList.add('gap'); bar.style.height = '75%'; }
+      else { bar.style.height = v + '%'; }
+      waveEl.appendChild(bar);
+    });
+
+    const trimToggle = document.getElementById('sim-trim-toggle');
+    const trimStats = document.getElementById('sim-trim-stats');
+    trimToggle.addEventListener('click', () => {
+      const on = trimToggle.classList.toggle('on');
+      waveEl.querySelectorAll('.bar.silent').forEach(b => b.classList.toggle('removed', on));
+      trimStats.textContent = on
+        ? '原 30m 00s → 保留说话 12m 15s（切除 17m 45s 空白，节省 59%）'
+        : '点击开关体验实时消除空白无说话部分';
+    });
+
+    // Copy SHA-256
+    document.getElementById('copy-sha').addEventListener('click', async (e) => {
+      const sha = document.getElementById('ipa-sha').textContent.trim();
+      try {
+        await navigator.clipboard.writeText(sha);
+        e.target.textContent = '已复制 ✓';
+        setTimeout(() => e.target.textContent = '复制 SHA-256', 1800);
+      } catch {
+        e.target.textContent = '请手动选中复制';
+      }
+    });
+  </script>
+</body>
+</html>

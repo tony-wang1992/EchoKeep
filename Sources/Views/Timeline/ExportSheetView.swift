@@ -8,10 +8,14 @@ struct ExportSheetView: View {
     let segments: [SegmentSnapshot]
     let initialStart: Date
     let initialEnd: Date
+    var initialRemoveSilence: Bool = false
+    var initialSilenceSensitivity: SilenceTrimSensitivity = .balanced
 
     @State private var title: String = ""
     @State private var selectedFormat: ExportFormat = .m4a
     @State private var selectedDestination: ExportDestination = .appLibrary
+    @State private var removeSilence: Bool = false
+    @State private var silenceSensitivity: SilenceTrimSensitivity = .balanced
     @State private var enhanceSpeech: Bool = false
     @State private var includeAIPrompt: Bool = true
     @State private var selectedTemplate: AIPromptTemplate = .meetingMinutes
@@ -96,6 +100,18 @@ struct ExportSheetView: View {
                 }
 
                 Section("离线处理选项") {
+                    Toggle("消除空白无说话部分（仅保留说话段）", isOn: $removeSilence)
+                    if removeSilence {
+                        Picker("去空灵敏度", selection: $silenceSensitivity) {
+                            ForEach(SilenceTrimSensitivity.allCases) { level in
+                                Text(level.rawValue).tag(level)
+                            }
+                        }
+                        Text(silenceSensitivity.descriptionText)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+
                     Toggle("离线人声增强（压低背景音乐）", isOn: $enhanceSpeech)
                     if enhanceSpeech {
                         let modelLabel = coordinator.coreMLModelName.map { "CoreML 模型：\($0)" } ?? "原生 100Hz–4000Hz 带通滤波 + 动态降噪"
@@ -178,6 +194,8 @@ struct ExportSheetView: View {
                 }
             }
             .onAppear {
+                removeSilence = initialRemoveSilence
+                silenceSensitivity = initialSilenceSensitivity
                 includeAIPrompt = coordinator.settings.includeAIPromptHeader
                 selectedTemplate = coordinator.settings.aiPromptTemplate
                 let datePart = Formatters.dateShortMD.string(from: initialStart)
@@ -230,6 +248,8 @@ struct ExportSheetView: View {
                         format: selectedFormat,
                         destination: selectedDestination,
                         enhanceSpeech: enhanceSpeech,
+                        removeSilence: removeSilence,
+                        silenceTrimOptions: silenceSensitivity.options,
                         localeID: coordinator.settings.transcriptionLocaleID,
                         includeAIPromptHeader: includeAIPrompt,
                         aiPromptText: promptText,
@@ -252,9 +272,13 @@ struct ExportSheetView: View {
 
                 await MainActor.run {
                     isExporting = false
+                    let totalRemoved = producedResults.reduce(0.0) { $0 + $1.silenceRemovedSeconds }
+                    let removedHint = totalRemoved >= 1.0
+                        ? "（已切除空白 \(Formatters.durationCompact(totalRemoved))）"
+                        : ""
                     switch selectedDestination {
                     case .appLibrary:
-                        completionMessage = "已保存 \(producedResults.count) 个文件到「已导出」"
+                        completionMessage = "已保存 \(producedResults.count) 个文件到「已导出」\(removedHint)"
                     case .filesOrICloud:
                         if let first = producedResults.first {
                             fileExporterDocument = ExportFileDocument(fileURL: first.fileURL)

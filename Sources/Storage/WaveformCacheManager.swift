@@ -8,10 +8,13 @@ import Foundation
 /// 确保时间轴反复打开时零重复解码、零额外耗电。
 actor WaveformCacheManager {
     private var memoryCache: [UUID: [Float]] = [:]
-    private let maxMemoryEntries = 48
+    private var lruOrder: [UUID] = []
+    /// 限制最多在内存中保留 16 个切片波形（总计 < 80 KB），后台或内存警告时立即清空。
+    private let maxMemoryEntries = 16
 
     func peaks(for segment: SegmentSnapshot, localURL: URL) async -> [Float] {
         if let cached = memoryCache[segment.id] {
+            touchLRU(segment.id)
             return cached
         }
 
@@ -31,15 +34,25 @@ actor WaveformCacheManager {
 
     func invalidateMemoryCache() {
         memoryCache.removeAll()
+        lruOrder.removeAll()
     }
 
     // MARK: - 内部实现
 
+    private func touchLRU(_ id: UUID) {
+        if let idx = lruOrder.firstIndex(of: id) {
+            lruOrder.remove(at: idx)
+        }
+        lruOrder.append(id)
+    }
+
     private func storeInMemory(id: UUID, peaks: [Float]) {
-        if memoryCache.count >= maxMemoryEntries, let firstKey = memoryCache.keys.first {
-            memoryCache.removeValue(forKey: firstKey)
+        if memoryCache[id] == nil, memoryCache.count >= maxMemoryEntries, !lruOrder.isEmpty {
+            let evicted = lruOrder.removeFirst()
+            memoryCache.removeValue(forKey: evicted)
         }
         memoryCache[id] = peaks
+        touchLRU(id)
     }
 
     private func computePeaks(from url: URL, estimatedDuration: TimeInterval) async -> [Float] {
@@ -83,39 +96,70 @@ actor WaveformCacheManager {
         var currentMax: Int16 = 0
         var countInBucket = 0
         let scale: Float = 1.0 / Float(Int16.max)
+        var scratchBuffer: [UInt8] = []
 
-        while reader.status == .reading, let sampleBuffer = output.copyNextSampleBuffer() {
-            guard let blockBuffer = CMSampleBufferGetDataBuffer(sampleBuffer) else {
-                continue
-            }
-            let byteLength = CMBlockBufferGetDataLength(blockBuffer)
-            let sampleCount = byteLength / MemoryLayout<Int16>.size
-            guard sampleCount > 0 else { continue }
-
-            var rawData = Data(count: byteLength)
-            let status = rawData.withUnsafeMutableBytes { dst -> OSStatus in
-                guard let base = dst.baseAddress else { return -1 }
-                return CMBlockBufferCopyDataBytes(blockBuffer, atOffset: 0, dataLength: byteLength, destination: base)
-            }
-            guard status == kCMBlockBufferNoErr else { continue }
-
-            rawData.withUnsafeBytes { ptr in
-                let samples = ptr.bindMemory(to: Int16.self)
-                // 每 4 个样本跳采一次（等效 2kHz 包络），对肉眼波形完全等价但快 4 倍
-                var idx = 0
-                while idx < samples.count {
-                    let s = samples[idx]
-                    let absVal = s == Int16.min ? Int16.max : abs(s)
-                    if absVal > currentMax { currentMax = absVal }
-                    countInBucket += 4
-                    if countInBucket >= samplesPerBucket {
-                        peaks.append(min(1.0, Float(currentMax) * scale))
-                        currentMax = 0
-                        countInBucket = 0
-                    }
-                    idx += 4
+        while reader.status == .reading {
+            let shouldContinue = autoreleasepool { () -> Bool in
+                guard let sampleBuffer = output.copyNextSampleBuffer() else {
+                    return false
                 }
+                guard let blockBuffer = CMSampleBufferGetDataBuffer(sampleBuffer) else {
+                    return true
+                }
+                let byteLength = CMBlockBufferGetDataLength(blockBuffer)
+                let sampleCount = byteLength / MemoryLayout<Int16>.size
+                guard sampleCount > 0 else { return true }
+
+                func scan(from basePointer: UnsafePointer<Int8>, byteLength: Int) {
+                    let count = byteLength / MemoryLayout<Int16>.size
+                    basePointer.withMemoryRebound(to: Int16.self, capacity: count) { samples in
+                        // 每 4 个样本跳采一次（等效 2kHz 包络），对肉眼波形完全等价但快 4 倍
+                        var idx = 0
+                        while idx < count {
+                            let s = samples[idx]
+                            let absVal = s == Int16.min ? Int16.max : abs(s)
+                            if absVal > currentMax { currentMax = absVal }
+                            countInBucket += 4
+                            if countInBucket >= samplesPerBucket {
+                                peaks.append(min(1.0, Float(currentMax) * scale))
+                                currentMax = 0
+                                countInBucket = 0
+                            }
+                            idx += 4
+                        }
+                    }
+                }
+
+                var lengthAtOffset = 0
+                var totalLengthOut = 0
+                var dataPointer: UnsafeMutablePointer<Int8>?
+                let ptrStatus = CMBlockBufferGetDataPointer(
+                    blockBuffer,
+                    atOffset: 0,
+                    lengthAtOffsetOut: &lengthAtOffset,
+                    totalLengthOut: &totalLengthOut,
+                    dataPointerOut: &dataPointer
+                )
+                if ptrStatus == kCMBlockBufferNoErr, let dataPointer, lengthAtOffset == byteLength {
+                    scan(from: dataPointer, byteLength: byteLength)
+                } else {
+                    if scratchBuffer.count < byteLength {
+                        scratchBuffer = [UInt8](repeating: 0, count: byteLength)
+                    }
+                    let status = scratchBuffer.withUnsafeMutableBytes { dst -> OSStatus in
+                        guard let base = dst.baseAddress else { return -1 }
+                        return CMBlockBufferCopyDataBytes(blockBuffer, atOffset: 0, dataLength: byteLength, destination: base)
+                    }
+                    if status == kCMBlockBufferNoErr {
+                        scratchBuffer.withUnsafeBytes { ptr in
+                            guard let base = ptr.bindMemory(to: Int8.self).baseAddress else { return }
+                            scan(from: base, byteLength: byteLength)
+                        }
+                    }
+                }
+                return true
             }
+            if !shouldContinue { break }
         }
 
         if countInBucket > 0 {
