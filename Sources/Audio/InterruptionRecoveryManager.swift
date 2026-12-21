@@ -74,7 +74,7 @@ final class InterruptionRecoveryManager {
             let rawType = userInfo[AVAudioSessionInterruptionTypeKey] as? UInt
             let rawOptions = userInfo[AVAudioSessionInterruptionOptionKey] as? UInt
             let rawReason = userInfo[AVAudioSessionInterruptionReasonKey] as? UInt
-            let wasSuspended = rawReason.flatMap { AVAudioSession.InterruptionReason(rawValue: $0) } == .appWasSuspended
+            let wasSuspended = rawReason.flatMap { AVAudioSession.InterruptionReason(rawValue: $0) } == .builtInMicMuted
             Task { @MainActor [weak self] in
                 self?.handleInterruptionNotification(
                     rawType: rawType,
@@ -184,7 +184,7 @@ final class InterruptionRecoveryManager {
             if hasActiveCall {
                 reason = "电话 / VoIP 通话打断"
             } else if wasSuspended {
-                reason = "系统挂起 / 第三方音频打断"
+                reason = "麦克风静音 / 系统中断"
             } else {
                 reason = "音频会话被系统或其他 App 打断"
             }

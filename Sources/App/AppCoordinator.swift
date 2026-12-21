@@ -60,8 +60,8 @@ final class AppCoordinator {
 
     // MARK: - 前台专用任务（进入后台必须立即 cancel）
 
-    private var meteringTask: Task<Void, Never>?
-    private var memoryWarningToken: NSObjectProtocol?
+    private nonisolated(unsafe) var meteringTask: Task<Void, Never>?
+    private nonisolated(unsafe) var memoryWarningToken: NSObjectProtocol?
     private var didBootstrap = false
 
     deinit {
