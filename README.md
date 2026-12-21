@@ -28,7 +28,7 @@
 
 | 文件 | 说明 | 大小 | SHA-256 |
 |---|---|---|---|
-| [**EchoKeep-v1.0.1.ipa**](https://github.com/tony-wang1992/EchoKeep/releases/latest/download/EchoKeep-v1.0.1.ipa) | 未签名 `arm64` IPA（iOS 17.0+，内置 LAME 与 AppIcon） | `__IPA_SIZE__` | `__IPA_SHA256__` |
+| [**EchoKeep-v1.0.1.ipa**](https://github.com/tony-wang1992/EchoKeep/releases/latest/download/EchoKeep-v1.0.1.ipa) | 未签名 `arm64` IPA（iOS 17.0+，内置 LAME 与 AppIcon） | `1.86 MB` | `ce0d6316c93aaa534bdfa3bfbee1c896b9bb630b8321c2feef4ee4fdf14a808c` |
 | [**SHA256SUMS.txt**](https://github.com/tony-wang1992/EchoKeep/releases/latest/download/SHA256SUMS.txt) | 官方校验文件 | — | — |
 | [**源码 ZIP**](https://github.com/tony-wang1992/EchoKeep/archive/refs/tags/v1.0.1.zip) | 完整 SwiftUI + XcodeGen 工程源码 | — | — |
 
