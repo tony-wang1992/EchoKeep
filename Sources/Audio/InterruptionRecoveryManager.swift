@@ -73,7 +73,8 @@ final class InterruptionRecoveryManager {
             guard let userInfo = notification.userInfo else { return }
             let rawType = userInfo[AVAudioSessionInterruptionTypeKey] as? UInt
             let rawOptions = userInfo[AVAudioSessionInterruptionOptionKey] as? UInt
-            let wasSuspended = (userInfo[AVAudioSessionInterruptionWasSuspendedKey] as? Bool) ?? false
+            let rawReason = userInfo[AVAudioSessionInterruptionReasonKey] as? UInt
+            let wasSuspended = rawReason.flatMap { AVAudioSession.InterruptionReason(rawValue: $0) } == .appWasSuspended
             Task { @MainActor [weak self] in
                 self?.handleInterruptionNotification(
                     rawType: rawType,

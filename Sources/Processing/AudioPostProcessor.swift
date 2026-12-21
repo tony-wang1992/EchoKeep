@@ -153,7 +153,7 @@ final class NativeSpeechIsolationProcessor: AudioPostProcessor {
             paramTree.parameter(withAddress: AUParameterAddress(kDynamicsProcessorParam_HeadRoom))?.value = 6.0
             paramTree.parameter(withAddress: AUParameterAddress(kDynamicsProcessorParam_ExpansionRatio))?.value = 2.0
             paramTree.parameter(withAddress: AUParameterAddress(kDynamicsProcessorParam_ExpansionThreshold))?.value = -42.0
-            paramTree.parameter(withAddress: AUParameterAddress(kDynamicsProcessorParam_MasterGain))?.value = 3.0
+            paramTree.parameter(withAddress: AUParameterAddress(kDynamicsProcessorParam_OverallGain))?.value = 3.0
         }
 
         let outputFile = try AVAudioFile(
@@ -162,7 +162,7 @@ final class NativeSpeechIsolationProcessor: AudioPostProcessor {
         )
 
         try engine.start()
-        player.scheduleFile(sourceFile, at: nil)
+        await player.scheduleFile(sourceFile, at: nil)
         player.play()
 
         guard let renderBuffer = AVAudioPCMBuffer(
