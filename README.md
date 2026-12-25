@@ -8,13 +8,13 @@
 
 面向**个人自签安装长期日常使用**（不上架 App Store），支持智能「仅保留说话片段 · 消除空白静音」、通话打断四重自动恢复、音乐共存、iCloud 容错降级与主流 AI 工具一键导出。
 
-[![Version](https://img.shields.io/badge/version-v1.1.0-3ddaa0?style=flat-square)](https://github.com/tony-wang1992/EchoKeep/releases/latest)
+[![Version](https://img.shields.io/badge/version-v1.1.1-3ddaa0?style=flat-square)](https://github.com/tony-wang1992/EchoKeep/releases/latest)
 [![Platform](https://img.shields.io/badge/iOS-17.0%2B-007aff?style=flat-square)](https://github.com/tony-wang1992/EchoKeep)
 [![Swift](https://img.shields.io/badge/Swift-5.9%2B-f05138?style=flat-square)](https://swift.org)
 [![Build](https://github.com/tony-wang1992/EchoKeep/actions/workflows/build-ipa.yml/badge.svg)](https://github.com/tony-wang1992/EchoKeep/actions/workflows/build-ipa.yml)
 [![License](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
 
-[**🌐 在线网页交互预览**](https://tony-wang1992.github.io/EchoKeep/) · [**⬇ 下载 v1.1.0 IPA**](https://github.com/tony-wang1992/EchoKeep/releases/latest/download/EchoKeep-v1.1.0.ipa) · [**📋 更新日志**](CHANGELOG.md) · [**🛠 自签与测试指南**](docs/SIDELOAD_AND_TEST_GUIDE.md)
+[**🌐 在线网页交互预览**](https://tony-wang1992.github.io/EchoKeep/) · [**⬇ 下载 v1.1.1 IPA**](https://github.com/tony-wang1992/EchoKeep/releases/latest/download/EchoKeep-v1.1.1.ipa) · [**📋 更新日志**](CHANGELOG.md) · [**🛠 自签与测试指南**](docs/SIDELOAD_AND_TEST_GUIDE.md)
 
 </div>
 
@@ -24,13 +24,13 @@
 
 > **稳定性与不丢录音 > 极致省电与低发热 > 极低内存防 Jetsam > 通话打断后自动无缝恢复 > 灵活导出与主流 AI 工具兼容**
 
-## ✨ 下载最新版本（v1.1.0）
+## ✨ 下载最新版本（v1.1.1）
 
 | 文件 | 说明 | 大小 | SHA-256 |
 |---|---|---|---|
-| [**EchoKeep-v1.1.0.ipa**](https://github.com/tony-wang1992/EchoKeep/releases/latest/download/EchoKeep-v1.1.0.ipa) | 未签名 `arm64` IPA（iOS 17.0+，内置 LAME 与 AppIcon） | `2.08 MB` | `058aa50fdc20d561c0bf239e1c1abc1645c60613d294adcaf178b18d03b84c14` |
+| [**EchoKeep-v1.1.1.ipa**](https://github.com/tony-wang1992/EchoKeep/releases/latest/download/EchoKeep-v1.1.1.ipa) | 未签名 `arm64` IPA（iOS 17.0+，内置 LAME 与 AppIcon） | `2.12 MB` | `afd329412d641a09a3aea0a5c20a23d3950a4cbe04ff0660bece2cfb4a0577be` |
 | [**SHA256SUMS.txt**](https://github.com/tony-wang1992/EchoKeep/releases/latest/download/SHA256SUMS.txt) | 官方校验文件 | `86 bytes` | — |
-| [**源码 ZIP**](https://github.com/tony-wang1992/EchoKeep/archive/refs/tags/v1.1.0.zip) | 完整 SwiftUI + XcodeGen 工程源码 | — | — |
+| [**源码 ZIP**](https://github.com/tony-wang1992/EchoKeep/archive/refs/tags/v1.1.1.zip) | 完整 SwiftUI + XcodeGen 工程源码 | — | — |
 
 ## 🌟 核心特性一览
 
@@ -70,7 +70,7 @@
 
 ## 📦 安装方式
 
-- **SideStore / AltStore（推荐免费自签）**：下载 `EchoKeep-v1.1.0.ipa` 后导入签名安装，默认纯本地模式无报错。
+- **SideStore / AltStore（推荐免费自签）**：下载 `EchoKeep-v1.1.1.ipa` 后导入签名安装，默认纯本地模式无报错。
 - **TrollStore**：直接安装永久有效。
 - **Xcode 源码自签**：
   ```bash
@@ -87,7 +87,7 @@
 
 ```text
 EchoKeep/
-├── project.yml                           # XcodeGen 工程描述（v1.1.0, Release / Release-iCloud）
+├── project.yml                           # XcodeGen 工程描述（v1.1.1, Release / Release-iCloud）
 ├── .github/
 │   ├── workflows/build-ipa.yml           # macOS-15 自动编译未签名 IPA 工作流
 │   └── ISSUE_TEMPLATE/                   # Bug / Feature 标准模板

@@ -278,7 +278,7 @@
 
   <header class="container hero">
     <div>
-      <div class="pill">🚀 v1.1.0 发布 · 运行诊断日志系统 + 关键稳定性修复 + 体验升级</div>
+      <div class="pill">🚀 v1.1.1 发布 · 时间轴日历录音圆点标识 + 运行诊断日志</div>
       <div class="hero-head">
         <img class="hero-icon" src="assets/AppIcon.png" alt="EchoKeep AppIcon" />
         <div>
@@ -290,8 +290,8 @@
         专为个人自签长期日常使用打造的 iOS 17+ 开源录音 App。全程硬件 AAC 直写、后台零 UI 开销、四重通话打断自动恢复、智能消除空白无说话部分，并原生兼容 DeepSeek / 豆包 / 元宝 / Gemini。
       </p>
       <div class="cta-row">
-        <a class="btn btn-primary" href="https://github.com/tony-wang1992/EchoKeep/releases/latest/download/EchoKeep-v1.1.0.ipa">
-          ⬇ 下载 v1.1.0 IPA
+        <a class="btn btn-primary" href="https://github.com/tony-wang1992/EchoKeep/releases/latest/download/EchoKeep-v1.1.1.ipa">
+          ⬇ 下载 v1.1.1 IPA
         </a>
         <a class="btn btn-secondary" href="https://github.com/tony-wang1992/EchoKeep/releases/latest">
           📦 发布页与源码
@@ -401,7 +401,7 @@
                 <div class="log-item"><b>iCloud 模式</b><span style="float:right;color:var(--muted)">纯本地已降级</span></div>
                 <div class="log-item"><b>运行诊断日志</b><span style="float:right;color:var(--accent)">自检 + ≤1MB 轮转</span></div>
                 <div class="log-item"><b>离线转文字语言</b><span style="float:right;color:var(--muted)">zh-CN</span></div>
-                <div class="log-item"><b>版本</b><span style="float:right;color:var(--accent)">v1.1.0 (3)</span></div>
+                <div class="log-item"><b>版本</b><span style="float:right;color:var(--accent)">v1.1.1 (4)</span></div>
               </div>
             </div>
           </div>
@@ -464,25 +464,25 @@
   <section class="container" id="download">
     <div class="download-box">
       <div>
-        <h2 style="font-size:1.7rem;margin-bottom:8px">下载 EchoKeep v1.1.0</h2>
+        <h2 style="font-size:1.7rem;margin-bottom:8px">下载 EchoKeep v1.1.1</h2>
         <p style="color:var(--muted);font-size:0.95rem;margin-bottom:16px">
           未签名 Release IPA（`arm64` / iOS 17.0+），由 GitHub Actions `macos-15` 自动编译，内置 `LAME-xcframework 3.100.3` 与定制 AppIcon。
         </p>
         <div class="cta-row" style="margin-bottom:8px">
-          <a class="btn btn-primary" href="https://github.com/tony-wang1992/EchoKeep/releases/latest/download/EchoKeep-v1.1.0.ipa">⬇ 直接下载 IPA</a>
+          <a class="btn btn-primary" href="https://github.com/tony-wang1992/EchoKeep/releases/latest/download/EchoKeep-v1.1.1.ipa">⬇ 直接下载 IPA</a>
           <a class="btn btn-secondary" href="https://github.com/tony-wang1992/EchoKeep/releases/latest/download/SHA256SUMS.txt">校验文件 SHA256SUMS</a>
-          <a class="btn btn-secondary" href="https://github.com/tony-wang1992/EchoKeep/archive/refs/tags/v1.1.0.zip">源码 ZIP</a>
+          <a class="btn btn-secondary" href="https://github.com/tony-wang1992/EchoKeep/archive/refs/tags/v1.1.1.zip">源码 ZIP</a>
         </div>
         <div class="hash-box mono">
-          <div style="color:var(--text);margin-bottom:4px">SHA-256（<span id="ipa-size">2.08 MB</span>）</div>
-          <div id="ipa-sha">058aa50fdc20d561c0bf239e1c1abc1645c60613d294adcaf178b18d03b84c14</div>
+          <div style="color:var(--text);margin-bottom:4px">SHA-256（<span id="ipa-size">2.12 MB</span>）</div>
+          <div id="ipa-sha">afd329412d641a09a3aea0a5c20a23d3950a4cbe04ff0660bece2cfb4a0577be</div>
         </div>
         <button class="copy-btn" id="copy-sha">复制 SHA-256</button>
       </div>
       <div>
         <table style="margin-top:0">
           <tr><th>项目</th><th>信息</th></tr>
-          <tr><td>版本</td><td>v1.1.0 (Build 3)</td></tr>
+          <tr><td>版本</td><td>v1.1.1 (Build 4)</td></tr>
           <tr><td>最低系统</td><td>iOS 17.0+</td></tr>
           <tr><td>Bundle ID</td><td class="mono">com.personal.echokeep</td></tr>
           <tr><td>后台模式</td><td class="mono">audio</td></tr>
@@ -505,7 +505,12 @@
       <h2>版本更新记录</h2>
     </div>
     <div class="card">
-      <h3 style="color:var(--accent)">v1.1.0 · 2026-12-25（当前最新）</h3>
+      <h3 style="color:var(--accent)">v1.1.1 · 2026-12-25（当前最新）</h3>
+      <p style="margin-top:8px">
+        • 时间轴「跳转日期」日历升级为原生 `UICalendarView`：在所有有录音的日期数字下方显示主题色小圆点标识，一眼识别有无录音并支持跨午夜及录制中切片标记。<br/>
+        • 底部新增图例与当日录音状态，提供「回到今天」/「最近录音」快捷跳转按钮；禁止误触取消已选日期并屏蔽未来日期。
+      </p>
+      <h3 style="margin-top:18px">v1.1.0 · 2026-12-25</h3>
       <p style="margin-top:8px">
         • 新增极低功耗运行诊断与日志系统（`DiagnosticLogger` + `DiagnosticLogView`）：250 条内存环形缓冲 + 3 秒合并批量落盘 + 512 KB 双文件轮转，支持 6 项一键系统健康自检、分类/级别/关键词筛选与完整 `.log` 诊断报告导出。<br/>
         • 9 项关键 BUG 修复：消除切片轮转 `DispatchQueue.main.sync` 死锁风险、修复路由自愈后卡在 `.recovering` 状态、改用原子 `replaceItemAt` 与 `AVAssetReader` 失败拦截杜绝丢录音、串行化 SwiftData 切片写入、新增 `AudioTimelineMap` 修复预去静音子时段导出与时间戳偏移、多文件导出支持超过 50 MB 全分段保存、静音键兼容 `.playback` 回放并自动复位、修复时间轴日期越界与冷启动 iCloud Wi-Fi 误判。<br/>
