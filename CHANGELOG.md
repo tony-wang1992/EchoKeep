@@ -2,6 +2,14 @@
 
 本项目遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/) 语义化版本规范。
 
+## [v1.1.1] - 2026-12-25
+
+### ✨ 新增与优化
+- **时间轴「跳转日期」日历录音圆点标识（`RecordingCalendarView`）**：
+  - 将原 `DatePicker(.graphical)` 替换为基于原生 `UICalendarView` 的 `DecoratedCalendarView`（`wantsDateDecorations = true`），在所有有录音的日期数字下方显示主题色（`AccentColor`）小圆点。
+  - 新增 `RecordedDayKey` 与 `RecordingStoreActor.fetchRecordedDays(activeSegmentID:)`，同步支持当前正在录制中的切片与跨午夜切片标记；仅在打开日历弹窗时按需加载，后台零开销。
+  - 底部新增图例（「有录音日期（共 N 天）」与当日状态提示）及**「回到今天」/「最近录音」**快捷跳转按钮；禁止误触取消已选日期并屏蔽未来日期。
+
 ## [v1.1.0] - 2026-12-25
 
 ### 🛠 关键 BUG 修复

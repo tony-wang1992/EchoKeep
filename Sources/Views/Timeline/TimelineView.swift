@@ -204,19 +204,12 @@ struct RecordingTimelineView: View {
                 }
             }
             .sheet(isPresented: $showDatePickerSheet) {
-                NavigationStack {
-                    DatePicker("选择日期", selection: $selectedDate, displayedComponents: .date)
-                        .datePickerStyle(.graphical)
-                        .padding()
-                        .navigationTitle("跳转日期")
-                        .navigationBarTitleDisplayMode(.inline)
-                        .toolbar {
-                            ToolbarItem(placement: .confirmationAction) {
-                                Button("完成") { showDatePickerSheet = false }
-                            }
-                        }
-                }
-                .presentationDetents([.medium])
+                RecordingCalendarSheet(
+                    coordinator: coordinator,
+                    selectedDate: $selectedDate
+                )
+                .presentationDetents([.height(520), .large])
+                .presentationDragIndicator(.visible)
             }
         }
     }

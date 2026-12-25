@@ -127,6 +127,40 @@ struct MusicRegion: Codable, Sendable, Identifiable, Hashable {
     }
 }
 
+/// 日历日期轻量键（仅包含年/月/日，用于跨 Actor 传递与日历小圆点标识）。
+struct RecordedDayKey: Sendable, Hashable, Comparable {
+    let year: Int
+    let month: Int
+    let day: Int
+
+    init(year: Int, month: Int, day: Int) {
+        self.year = year
+        self.month = month
+        self.day = day
+    }
+
+    init(date: Date, calendar: Calendar = .current) {
+        let comps = calendar.dateComponents([.year, .month, .day], from: date)
+        self.year = comps.year ?? 1970
+        self.month = comps.month ?? 1
+        self.day = comps.day ?? 1
+    }
+
+    static func < (lhs: RecordedDayKey, rhs: RecordedDayKey) -> Bool {
+        (lhs.year, lhs.month, lhs.day) < (rhs.year, rhs.month, rhs.day)
+    }
+
+    func toDateComponents(calendar: Calendar = .current) -> DateComponents {
+        DateComponents(calendar: calendar, year: year, month: month, day: day)
+    }
+
+    func toDate(calendar: Calendar = .current) -> Date? {
+        calendar.date(from: toDateComponents(calendar: calendar)).map {
+            calendar.startOfDay(for: $0)
+        }
+    }
+}
+
 struct SegmentSnapshot: Sendable, Identifiable, Hashable {
     let id: UUID
     let startDate: Date

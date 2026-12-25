@@ -128,6 +128,36 @@ actor RecordingStoreActor {
         return try modelContext.fetch(descriptor).map { $0.snapshot() }
     }
 
+    /// 返回所有存在有效录音（或当前正在录制中切片）的日期集合，供日历小圆点标记使用。
+    func fetchRecordedDays(activeSegmentID: UUID?) throws -> Set<RecordedDayKey> {
+        let recordingRaw = SegmentType.recording.rawValue
+        let descriptor = FetchDescriptor<RecordingSegment>(
+            predicate: #Predicate { $0.segmentTypeRaw == recordingRaw }
+        )
+        let models = try modelContext.fetch(descriptor)
+        let calendar = Calendar.current
+        var days = Set<RecordedDayKey>()
+
+        for model in models {
+            guard model.duration > 0 || model.id == activeSegmentID else { continue }
+            let startDay = calendar.startOfDay(for: model.startDate)
+            days.insert(RecordedDayKey(date: startDay, calendar: calendar))
+
+            // 兼容跨午夜切片：同时标记跨越的日期（单片最多标记 3 天以防异常时间戳）
+            let endDay = calendar.startOfDay(for: model.endDate)
+            if endDay > startDay {
+                var cursor = startDay
+                for _ in 0..<2 {
+                    guard let next = calendar.date(byAdding: .day, value: 1, to: cursor),
+                          next <= endDay else { break }
+                    days.insert(RecordedDayKey(date: next, calendar: calendar))
+                    cursor = next
+                }
+            }
+        }
+        return days
+    }
+
     func fetchTodayRecordedDuration(activeSegmentID: UUID? = nil) throws -> TimeInterval {
         let segments = try fetchSegments(forDay: Date())
         return segments
