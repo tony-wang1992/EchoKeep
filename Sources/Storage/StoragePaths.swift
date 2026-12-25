@@ -62,6 +62,23 @@ enum StoragePaths {
         return url
     }
 
+    /// 运行诊断日志目录（Documents/Logs，锁屏可写且方便通过「文件」App 排查）
+    static var logsDirectory: URL {
+        let url = documentsDirectory.appendingPathComponent("Logs", isDirectory: true)
+        ensureDirectoryExists(url)
+        return url
+    }
+
+    /// 当前运行日志文件（上限 512 KB，超出后自动轮转）
+    static var currentLogFileURL: URL {
+        logsDirectory.appendingPathComponent("echokeep-runtime.log")
+    }
+
+    /// 上一份轮转归档日志文件
+    static var previousLogFileURL: URL {
+        logsDirectory.appendingPathComponent("echokeep-runtime.prev.log")
+    }
+
     /// SwiftData 数据库目录（Application Support/Database）
     static var databaseDirectory: URL {
         let url = applicationSupportDirectory.appendingPathComponent("Database", isDirectory: true)
@@ -127,6 +144,7 @@ enum StoragePaths {
         _ = modelsDirectory
         _ = waveformsDirectory
         _ = tempDirectory
+        _ = logsDirectory
         _ = databaseDirectory
     }
 
@@ -165,8 +183,30 @@ enum StoragePaths {
             exportsBytes: directorySize(exportsDirectory),
             waveformCacheBytes: directorySize(waveformsDirectory),
             modelsBytes: directorySize(modelsDirectory),
-            tempBytes: directorySize(tempDirectory)
+            tempBytes: directorySize(tempDirectory),
+            logsBytes: directorySize(logsDirectory)
         )
+    }
+
+    /// 清理运行日志目录
+    static func clearLogsDirectory() {
+        try? fileManager.removeItem(at: logsDirectory)
+        ensureDirectoryExists(logsDirectory)
+    }
+
+    /// 获取当前设备剩余可用磁盘空间（字节）。
+    static func availableDiskBytes() -> Int64? {
+        if let values = try? documentsDirectory.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]),
+           let capacity = values.volumeAvailableCapacityForImportantUsage,
+           capacity > 0 {
+            return capacity
+        }
+        if let values = try? documentsDirectory.resourceValues(forKeys: [.volumeAvailableCapacityKey]),
+           let capacity = values.volumeAvailableCapacity,
+           capacity >= 0 {
+            return Int64(capacity)
+        }
+        return nil
     }
 
     /// 清理波形缓存目录
@@ -222,8 +262,9 @@ struct StorageBreakdown: Sendable, Equatable {
     let waveformCacheBytes: Int64
     let modelsBytes: Int64
     let tempBytes: Int64
+    let logsBytes: Int64
 
     var totalBytes: Int64 {
-        recordingsBytes + exportsBytes + waveformCacheBytes + modelsBytes + tempBytes
+        recordingsBytes + exportsBytes + waveformCacheBytes + modelsBytes + tempBytes + logsBytes
     }
 }

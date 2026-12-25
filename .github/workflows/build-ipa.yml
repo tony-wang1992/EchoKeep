@@ -55,18 +55,21 @@ jobs:
 
       - name: Package unsigned IPA
         run: |
+          APP="build/Build/Products/Release-iphoneos/EchoKeep.app"
+          VERSION=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP/Info.plist")
           rm -rf Payload dist
           mkdir -p Payload dist
-          cp -r build/Build/Products/Release-iphoneos/EchoKeep.app Payload/
-          zip -r dist/EchoKeep-v1.0.1.ipa Payload
-          (cd dist && shasum -a 256 EchoKeep-v1.0.1.ipa > SHA256SUMS.txt)
+          cp -r "$APP" Payload/
+          zip -r "dist/EchoKeep-v${VERSION}.ipa" Payload
+          (cd dist && shasum -a 256 "EchoKeep-v${VERSION}.ipa" > SHA256SUMS.txt)
+          echo "APP_VERSION=${VERSION}" >> "$GITHUB_ENV"
           ls -lh dist/
           cat dist/SHA256SUMS.txt
 
       - name: Upload IPA artifact
         uses: actions/upload-artifact@v4
         with:
-          name: EchoKeep-v1.0.1-ipa
+          name: EchoKeep-v${{ env.APP_VERSION }}-ipa
           path: |
-            dist/EchoKeep-v1.0.1.ipa
+            dist/EchoKeep-v${{ env.APP_VERSION }}.ipa
             dist/SHA256SUMS.txt

@@ -63,13 +63,15 @@ actor CloudSyncManager {
             try? fileManager.createDirectory(at: docsURL, withIntermediateDirectories: true)
             availability = .available(containerURL: containerURL)
             availabilityLock.withLock { cachedAvailable = true }
-            startPathMonitorIfNeeded()
+            await startPathMonitorAndAwaitInitialPath()
+            EKLog.info(.sync, "iCloud 容器可用，已启用同步", meta: "connected=\(isConnected), wifi=\(isOnWiFi)")
         } else {
             availability = .unavailableSideloadMode
             availabilityLock.withLock { cachedAvailable = false }
             stopPathMonitor()
             // 自动降级：将历史遗留的 pendingUpload 重置为 localOnly
             try? await store.downgradePendingToLocalOnly()
+            EKLog.info(.sync, "未检测到 iCloud 权限，已优雅降级为纯本地模式")
         }
         return availability
     }
@@ -120,8 +122,10 @@ actor CloudSyncManager {
                 try copyToUbiquity(from: localURL, to: remoteURL, dayDirectory: dayDir)
                 try? await store.updateSyncStatus(id: segment.id, status: .synced)
                 uploadedCount += 1
+                EKLog.info(.sync, "切片已同步至 iCloud", meta: "file=\(segment.fileName), size=\(segment.fileSize)")
             } catch {
                 try? await store.updateSyncStatus(id: segment.id, status: .failed)
+                EKLog.error(.sync, "切片上传 iCloud 失败", error: error, meta: "file=\(segment.fileName)")
             }
         }
 
@@ -129,6 +133,9 @@ actor CloudSyncManager {
             await purgeExpiredLocalCopies(containerURL: containerURL, olderThanDays: policy.autoPurgeLocalDays)
         }
 
+        if uploadedCount > 0 {
+            EKLog.info(.sync, "本轮 iCloud 同步完成", meta: "uploaded=\(uploadedCount)")
+        }
         return uploadedCount
     }
 
@@ -166,33 +173,66 @@ actor CloudSyncManager {
             )
         }
 
+        EKLog.info(.sync, "本地副本已释放，正在从 iCloud 按需下载", meta: "file=\(segment.fileName)")
         try fileManager.startDownloadingUbiquitousItem(at: remoteURL)
 
         // 最多轮询等待 30 秒让 iCloud 完成下载
         for _ in 0..<60 {
+            try Task.checkCancellation()
             let values = try? remoteURL.resourceValues(forKeys: [.ubiquitousItemDownloadingStatusKey])
             if values?.ubiquitousItemDownloadingStatus == .current {
+                EKLog.info(.sync, "iCloud 文件下载完成", meta: "file=\(segment.fileName)")
                 return remoteURL
             }
             try await Task.sleep(for: .milliseconds(500))
         }
 
-        return remoteURL
+        let finalValues = try? remoteURL.resourceValues(forKeys: [.ubiquitousItemDownloadingStatusKey])
+        if finalValues?.ubiquitousItemDownloadingStatus == .current ||
+            (fileManager.fileExists(atPath: remoteURL.path) && StoragePaths.fileSizeBytes(at: remoteURL) > 0) {
+            return remoteURL
+        }
+
+        EKLog.error(.sync, "iCloud 文件下载超时", meta: "file=\(segment.fileName)")
+        throw NSError(
+            domain: "EchoKeep.CloudSync",
+            code: -4,
+            userInfo: [NSLocalizedDescriptionKey: "从 iCloud 下载切片超时（\(segment.fileName)），请检查网络后重试"]
+        )
     }
 
     // MARK: - 内部实现
 
-    private func startPathMonitorIfNeeded() {
+    /// 启动 `NWPathMonitor` 并短暂等待首次路径状态回调（上限 150ms），避免冷启动时误判为非 Wi-Fi。
+    private func startPathMonitorAndAwaitInitialPath() async {
         guard pathMonitor == nil else { return }
         let monitor = NWPathMonitor()
-        monitor.pathUpdateHandler = { [weak self] path in
-            let connected = path.status == .satisfied
-            let wifi = path.usesInterfaceType(.wifi) || path.usesInterfaceType(.wiredEthernet)
-            Task { [weak self] in
-                await self?.updateNetworkState(connected: connected, isOnWiFi: wifi)
+        let firstUpdateGate = FirstPathUpdateGate()
+
+        let initialPath = await withCheckedContinuation { (continuation: CheckedContinuation<(Bool, Bool)?, Never>) in
+            monitor.pathUpdateHandler = { [weak self] path in
+                let connected = path.status == .satisfied
+                let wifi = path.usesInterfaceType(.wifi) || path.usesInterfaceType(.wiredEthernet)
+                if firstUpdateGate.tryResume() {
+                    continuation.resume(returning: (connected, wifi))
+                } else {
+                    Task { [weak self] in
+                        await self?.updateNetworkState(connected: connected, isOnWiFi: wifi)
+                    }
+                }
+            }
+            monitor.start(queue: monitorQueue)
+            monitorQueue.asyncAfter(deadline: .now() + 0.15) {
+                if firstUpdateGate.tryResume() {
+                    continuation.resume(returning: nil)
+                }
             }
         }
-        monitor.start(queue: monitorQueue)
+
+        if let initialPath {
+            self.isConnected = initialPath.0
+            self.isOnWiFi = initialPath.1
+        }
         self.pathMonitor = monitor
     }
 
@@ -241,7 +281,9 @@ actor CloudSyncManager {
             do {
                 try fileManager.removeItem(at: localURL)
                 try? await store.updateSyncStatus(id: segment.id, status: .syncedLocalPurged)
+                EKLog.info(.sync, "已释放过期本地副本", meta: "file=\(segment.fileName)")
             } catch {
+                EKLog.warning(.sync, "释放过期本地副本失败", meta: "file=\(segment.fileName), err=\(error.localizedDescription)")
                 continue
             }
         }
@@ -256,6 +298,19 @@ actor CloudSyncManager {
             let batteryState = device.batteryState
             device.isBatteryMonitoringEnabled = previousState
             return batteryState == .charging || batteryState == .full
+        }
+    }
+}
+
+private final class FirstPathUpdateGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var didResume = false
+
+    func tryResume() -> Bool {
+        lock.withLock {
+            if didResume { return false }
+            didResume = true
+            return true
         }
     }
 }

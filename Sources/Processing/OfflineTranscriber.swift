@@ -48,6 +48,7 @@ protocol SpeechTranscriberProtocol: Sendable {
         audioURL: URL,
         startDate: Date,
         localeID: String,
+        timelineMap: AudioTimelineMap?,
         progress: (@Sendable (Double) -> Void)?
     ) async throws -> [TranscriptSegment]
 }
@@ -84,17 +85,21 @@ actor AppleOnDeviceTranscriber: SpeechTranscriberProtocol {
         audioURL: URL,
         startDate: Date,
         localeID: String,
+        timelineMap: AudioTimelineMap? = nil,
         progress: (@Sendable (Double) -> Void)?
     ) async throws -> [TranscriptSegment] {
         guard await Self.requestSpeechPermission() else {
+            EKLog.warning(.processing, "离线转文字失败：未授权语音识别")
             throw TranscriptionError.permissionDenied
         }
 
         let locale = Locale(identifier: localeID)
         guard let recognizer = SFSpeechRecognizer(locale: locale), recognizer.isAvailable else {
+            EKLog.error(.processing, "离线转文字失败：识别器不可用", meta: "locale=\(localeID)")
             throw TranscriptionError.recognizerUnavailable(localeID)
         }
         guard recognizer.supportsOnDeviceRecognition else {
+            EKLog.warning(.processing, "离线转文字失败：设备未安装离线语言包", meta: "locale=\(localeID)")
             throw TranscriptionError.onDeviceUnsupported(localeID)
         }
 
@@ -103,6 +108,7 @@ actor AppleOnDeviceTranscriber: SpeechTranscriberProtocol {
         guard totalDuration > 0.2 else { return [] }
 
         let totalChunks = max(1, Int(ceil(totalDuration / chunkDurationSeconds)))
+        EKLog.info(.processing, "开始离线语音转文字", meta: "locale=\(localeID), dur=\(String(format: "%.1f", totalDuration))s, chunks=\(totalChunks)")
         var allSegments: [TranscriptSegment] = []
 
         for chunkIndex in 0..<totalChunks {
@@ -125,7 +131,8 @@ actor AppleOnDeviceTranscriber: SpeechTranscriberProtocol {
                 recognizer: recognizer,
                 chunkURL: chunkURL,
                 baseOffset: chunkStart,
-                recordingStartDate: startDate
+                recordingStartDate: startDate,
+                timelineMap: timelineMap
             )
             allSegments.append(contentsOf: chunkSegments)
 
@@ -133,6 +140,7 @@ actor AppleOnDeviceTranscriber: SpeechTranscriberProtocol {
             progress?(ratio)
         }
 
+        EKLog.info(.processing, "离线语音转文字完成", meta: "chunks=\(totalChunks), utterances=\(allSegments.count)")
         return allSegments
     }
 
@@ -164,7 +172,8 @@ actor AppleOnDeviceTranscriber: SpeechTranscriberProtocol {
         recognizer: SFSpeechRecognizer,
         chunkURL: URL,
         baseOffset: TimeInterval,
-        recordingStartDate: Date
+        recordingStartDate: Date,
+        timelineMap: AudioTimelineMap?
     ) async throws -> [TranscriptSegment] {
         // 确保外部取消 Task 时立刻向底层的识别请求发送 cancel()，立即释放 ANE/CPU 资源
         let taskBox = RecognitionTaskBox()
@@ -174,6 +183,7 @@ actor AppleOnDeviceTranscriber: SpeechTranscriberProtocol {
                 chunkURL: chunkURL,
                 baseOffset: baseOffset,
                 recordingStartDate: recordingStartDate,
+                timelineMap: timelineMap,
                 taskBox: taskBox
             )
         } onCancel: {
@@ -186,6 +196,7 @@ actor AppleOnDeviceTranscriber: SpeechTranscriberProtocol {
         chunkURL: URL,
         baseOffset: TimeInterval,
         recordingStartDate: Date,
+        timelineMap: AudioTimelineMap?,
         taskBox: RecognitionTaskBox
     ) async throws -> [TranscriptSegment] {
         return try await withCheckedThrowingContinuation { continuation in
@@ -227,6 +238,7 @@ actor AppleOnDeviceTranscriber: SpeechTranscriberProtocol {
                     if nsError.code == 1110 || nsError.code == 203 {
                         guardBox.resumeOnce(.success([]))
                     } else {
+                        EKLog.warning(.processing, "语音识别分片返回错误", meta: "offset=\(Int(baseOffset))s, code=\(nsError.code), msg=\(error.localizedDescription)")
                         guardBox.resumeOnce(.failure(error))
                     }
                     return
@@ -239,15 +251,13 @@ actor AppleOnDeviceTranscriber: SpeechTranscriberProtocol {
                     return
                 }
 
-                // 尽量使用首段真实偏移，保持时间戳精准
-                let firstSegOffset = result.bestTranscription.segments.first?.timestamp ?? 0
-                let offset = baseOffset + firstSegOffset
-                let segment = TranscriptSegment(
-                    wallClockDate: recordingStartDate.addingTimeInterval(offset),
-                    offsetSeconds: offset,
-                    text: formatted
+                let utterances = Self.splitIntoUtterances(
+                    transcription: result.bestTranscription,
+                    baseOffset: baseOffset,
+                    recordingStartDate: recordingStartDate,
+                    timelineMap: timelineMap
                 )
-                guardBox.resumeOnce(.success([segment]))
+                guardBox.resumeOnce(.success(utterances))
             }
             taskBox.set(recognitionTask)
 
@@ -255,11 +265,119 @@ actor AppleOnDeviceTranscriber: SpeechTranscriberProtocol {
             Task {
                 try? await Task.sleep(for: .seconds(90))
                 if guardBox.isPending {
+                    EKLog.warning(.processing, "语音识别分片超时（90s），跳过本片继续", meta: "offset=\(Int(baseOffset))s")
                     taskBox.cancel()
                     guardBox.resumeOnce(.success([]))
                 }
             }
         }
+    }
+
+    /// 将 50 秒识别分片按自然停顿与句末标点切分为更易阅读与检索的短句，并映射回真实墙钟时间。
+    private static func splitIntoUtterances(
+        transcription: SFTranscription,
+        baseOffset: TimeInterval,
+        recordingStartDate: Date,
+        timelineMap: AudioTimelineMap?
+    ) -> [TranscriptSegment] {
+        func resolveWallClock(for globalOffset: TimeInterval) -> Date {
+            if let timelineMap, !timelineMap.isEmpty {
+                return timelineMap.wallClockDate(forAudioOffset: globalOffset)
+            }
+            return recordingStartDate.addingTimeInterval(globalOffset)
+        }
+
+        let sfSegments = transcription.segments
+        guard !sfSegments.isEmpty else {
+            let text = transcription.formattedString.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else { return [] }
+            return [TranscriptSegment(
+                wallClockDate: resolveWallClock(for: baseOffset),
+                offsetSeconds: baseOffset,
+                text: text
+            )]
+        }
+
+        let sentenceTerminators = CharacterSet(charactersIn: "。！？.!?;；")
+        var output: [TranscriptSegment] = []
+        var bufferParts: [String] = []
+        var groupStartOffset: TimeInterval = sfSegments[0].timestamp
+        var lastEndOffset: TimeInterval = sfSegments[0].timestamp
+
+        func flushGroup() {
+            let joined = joinSubstrings(bufferParts).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !joined.isEmpty else {
+                bufferParts.removeAll(keepingCapacity: true)
+                return
+            }
+            let globalOffset = baseOffset + groupStartOffset
+            output.append(TranscriptSegment(
+                wallClockDate: resolveWallClock(for: globalOffset),
+                offsetSeconds: globalOffset,
+                text: joined
+            ))
+            bufferParts.removeAll(keepingCapacity: true)
+        }
+
+        for (index, seg) in sfSegments.enumerated() {
+            let token = seg.substring
+            if bufferParts.isEmpty {
+                groupStartOffset = seg.timestamp
+            } else {
+                let pauseGap = seg.timestamp - lastEndOffset
+                let groupDuration = seg.timestamp - groupStartOffset
+                let endsWithPunctuation = bufferParts.last?
+                    .unicodeScalars.last
+                    .map { sentenceTerminators.contains($0) } ?? false
+
+                if pauseGap >= 1.2 || (groupDuration >= 14.0 && endsWithPunctuation) || groupDuration >= 26.0 {
+                    flushGroup()
+                    groupStartOffset = seg.timestamp
+                }
+            }
+
+            bufferParts.append(token)
+            lastEndOffset = seg.timestamp + max(0, seg.duration)
+
+            if index == sfSegments.count - 1 {
+                flushGroup()
+            }
+        }
+
+        if output.isEmpty {
+            let fallbackText = transcription.formattedString.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !fallbackText.isEmpty {
+                let globalOffset = baseOffset + sfSegments[0].timestamp
+                output.append(TranscriptSegment(
+                    wallClockDate: resolveWallClock(for: globalOffset),
+                    offsetSeconds: globalOffset,
+                    text: fallbackText
+                ))
+            }
+        }
+        return output
+    }
+
+    /// 合并中文/英文子词（中文之间不加多余空格，英文/数字词间保留空格）。
+    private static func joinSubstrings(_ parts: [String]) -> String {
+        var result = ""
+        for part in parts {
+            let trimmed = part.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            if result.isEmpty {
+                result = trimmed
+                continue
+            }
+            if let prev = result.unicodeScalars.last,
+               let next = trimmed.unicodeScalars.first,
+               prev.isASCII && next.isASCII &&
+               CharacterSet.alphanumerics.contains(prev) &&
+               CharacterSet.alphanumerics.contains(next) {
+                result.append(" ")
+            }
+            result.append(trimmed)
+        }
+        return result
     }
 }
 
@@ -287,6 +405,7 @@ struct WhisperKitTranscriberPlaceholder: SpeechTranscriberProtocol {
         audioURL: URL,
         startDate: Date,
         localeID: String,
+        timelineMap: AudioTimelineMap? = nil,
         progress: (@Sendable (Double) -> Void)?
     ) async throws -> [TranscriptSegment] {
         // 接入 WhisperKit 后替换为 WhisperKit(model:).transcribe(audioPath:)
@@ -294,6 +413,7 @@ struct WhisperKitTranscriberPlaceholder: SpeechTranscriberProtocol {
             audioURL: audioURL,
             startDate: startDate,
             localeID: localeID,
+            timelineMap: timelineMap,
             progress: progress
         )
     }

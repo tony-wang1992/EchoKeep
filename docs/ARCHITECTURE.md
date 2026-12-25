@@ -11,6 +11,9 @@
 | 打断恢复 | `InterruptionRecoveryManager` | `@MainActor` + CallKit `.utility` 队列 | 四重监听与退避重连状态机 |
 | 云同步 | `CloudSyncManager` | `actor` | iCloud Ubiquity 权限检测、按需网络/充电判断、过期本地副本清理 |
 | 离线处理 | `ExportEngine` / `MP3EncoderService` / `AppleOnDeviceTranscriber` / `WaveformCacheManager` | `actor` | 仅在用户主动触发或查看时间轴时按需执行 |
+| 诊断日志 | `DiagnosticLogger` | `@unchecked Sendable` + `.utility` 串行队列 | 内存环形缓冲 + 3s 合并落盘 + 512 KB 轮转，兼顾低功耗与现场回溯 |
+| 前台回放 | `AudioPlaybackController` | `@MainActor @Observable` | 静音键兼容 `.playback` 切换、播完自动复位、拖动与 1x–2x 倍速 |
+| 时间映射 | `AudioTimelineMap` | `Sendable` 值类型 | 跨切片/中断空窗/去静音后的真实墙钟 `[HH:MM:SS]` 映射 |
 
 ## 2. 极低功耗关键点
 
@@ -21,6 +24,9 @@
 5. **后台零 UI 开销**：切后台或切离 `录制` Tab 立刻取消 10Hz `meteringTask` 并设置 `isMeteringEnabled = false`。
 6. **无 iCloud 权限零监听开销**：免费 7 天自签模式下不启动 `NWPathMonitor`。
 7. **瞬时电池状态读取**：仅在真正需要评估「仅充电时同步」时打开 `isBatteryMonitoringEnabled`，读完立刻恢复关闭。
+8. **合并落盘运行日志**：`DiagnosticLogger` 对 `.debug`/`.info` 日志在后台串行队列延迟 3 秒批量写入磁盘，避免频繁 wake/flush；仅 `.warning`/`.error` 与切后台时立即刷盘。
+9. **无 `DispatchQueue.main.sync` 切片交接**：`AudioCaptureEngine` 直接调用线程安全的 `beginBackgroundTask` 并通过原子 `BackgroundTaskHolder.take()` 释放，消除主线程繁忙时的阻塞与死锁风险。
+10. **磁盘空间安全保护**：开新切片前自动检查可用空间（`< 80 MB` 清理缓存、`< 50 MB` 安全停录告警），杜绝写满导致数据库损坏。
 
 ## 3. 极低内存与防 Jetsam 架构（v1.0.1 强化）
 

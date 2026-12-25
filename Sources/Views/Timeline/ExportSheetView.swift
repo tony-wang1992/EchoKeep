@@ -1,5 +1,4 @@
 import SwiftUI
-import UniformTypeIdentifiers
 
 struct ExportSheetView: View {
     @Environment(\.dismiss) private var dismiss
@@ -26,10 +25,8 @@ struct ExportSheetView: View {
     @State private var exportTask: Task<Void, Never>?
     @State private var errorMessage: String?
 
-    @State private var fileExporterDocument: ExportFileDocument?
-    @State private var fileExporterType: UTType = .mpeg4Audio
-    @State private var fileExporterDefaultName: String = "EchoKeep"
-    @State private var showFileExporter = false
+    @State private var exportPickerURLs: [URL] = []
+    @State private var showDocumentExporter = false
 
     @State private var shareURLs: [URL] = []
     @State private var showShareSheet = false
@@ -140,6 +137,14 @@ struct ExportSheetView: View {
                     }
                     .pickerStyle(.inline)
                     .labelsHidden()
+
+                    if selectedDestination != .appLibrary {
+                        @Bindable var settings = coordinator.settings
+                        Toggle("同时在「已导出」保留副本", isOn: $settings.keepCopyInAppLibraryOnExternalExport)
+                        Text("开启后即便取消系统保存/分享面板，导出成果仍保留在 App 内。")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
                 }
 
                 if isExporting {
@@ -203,18 +208,18 @@ struct ExportSheetView: View {
                 let endPart = Formatters.timeHM.string(from: initialEnd).replacingOccurrences(of: ":", with: "")
                 title = "录音_\(datePart)_\(startPart)-\(endPart)"
             }
-            .fileExporter(
-                isPresented: $showFileExporter,
-                document: fileExporterDocument,
-                contentType: fileExporterType,
-                defaultFilename: fileExporterDefaultName
-            ) { result in
-                switch result {
-                case .success:
-                    completionMessage = "已保存到所选位置（本机 / iCloud 云盘）"
-                case .failure(let error):
-                    errorMessage = "保存失败：\(error.localizedDescription)"
-                }
+            .sheet(isPresented: $showDocumentExporter) {
+                DocumentExportSheet(
+                    urls: exportPickerURLs,
+                    onCompletion: { saved in
+                        completionMessage = "已保存 \(saved.count) 个文件到所选位置（本机 / iCloud 云盘）"
+                    },
+                    onCancel: {
+                        if coordinator.settings.keepCopyInAppLibraryOnExternalExport {
+                            completionMessage = "已取消外部保存，副本仍保留在「已导出」"
+                        }
+                    }
+                )
             }
             .sheet(isPresented: $showShareSheet) {
                 ShareSheet(activityItems: shareURLs)
@@ -247,6 +252,7 @@ struct ExportSheetView: View {
                         endDate: range.end,
                         format: selectedFormat,
                         destination: selectedDestination,
+                        alsoSaveToAppLibrary: coordinator.settings.keepCopyInAppLibraryOnExternalExport,
                         enhanceSpeech: enhanceSpeech,
                         removeSilence: removeSilence,
                         silenceTrimOptions: silenceSensitivity.options,
@@ -280,11 +286,9 @@ struct ExportSheetView: View {
                     case .appLibrary:
                         completionMessage = "已保存 \(producedResults.count) 个文件到「已导出」\(removedHint)"
                     case .filesOrICloud:
-                        if let first = producedResults.first {
-                            fileExporterDocument = ExportFileDocument(fileURL: first.fileURL)
-                            fileExporterType = ExportFileDocument.contentType(for: first.format)
-                            fileExporterDefaultName = first.fileName
-                            showFileExporter = true
+                        exportPickerURLs = producedResults.map { $0.fileURL }
+                        if !exportPickerURLs.isEmpty {
+                            showDocumentExporter = true
                         }
                     case .shareSheet:
                         shareURLs = producedResults.map { $0.fileURL }

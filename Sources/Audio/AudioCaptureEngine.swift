@@ -60,7 +60,10 @@ final class AudioCaptureEngine: @unchecked Sendable {
 
     var onStateChanged: (@Sendable (CaptureState) -> Void)?
     var onSegmentCompleted: (@Sendable (SegmentSnapshot) -> Void)?
-    var onRouteOrHealthEvent: (@Sendable (String) -> Void)?
+    /// 仅用于在 UI 提示横幅中展示信息，不触发恢复流程
+    var onStatusNotice: (@Sendable (String) -> Void)?
+    /// 仅在引擎内部无法自行恢复时触发退避恢复状态机
+    var onRecoveryNeeded: (@Sendable (String) -> Void)?
 
     // MARK: - 内部状态（仅在 `engineQueue` 上读写）
 
@@ -68,6 +71,8 @@ final class AudioCaptureEngine: @unchecked Sendable {
     private let store: RecordingStoreActor
     private let isCloudAvailableProvider: @Sendable () -> Bool
     private let silenceTrimmer = SilenceTrimmerService()
+    /// 串行化所有 SwiftData 切片写入，确保 insertSegment 严格先于 finalize/delete 完成
+    private var pendingStoreTask: Task<Void, Never>?
 
     private var activeRecorder: AVAudioRecorder?
     private var activeSegmentID: UUID?
@@ -137,12 +142,15 @@ final class AudioCaptureEngine: @unchecked Sendable {
                     self.activeConfig = config
                     self.updateCachedUserFlag(true)
 
+                    try self.checkDiskSpaceBeforeSliceLocked()
                     try AudioSessionConfigurator.configureAndActivate()
                     try self.startNewSliceLocked(config: config)
+                    EKLog.info(.audio, "开始全天候后台录音", meta: "slice=\(config.sliceDurationMinutes)m, sr=\(config.sampleRate), br=\(config.bitRate), keepSpeechOnly=\(config.keepSpeechOnly)")
                     continuation.resume(returning: ())
                 } catch {
                     self.userWantsRecording = false
                     self.updateCachedUserFlag(false)
+                    EKLog.error(.audio, "启动录音失败", error: error)
                     self.transitionStateLocked(.error("启动录音失败：\(error.localizedDescription)"))
                     continuation.resume(throwing: error)
                 }
@@ -154,6 +162,7 @@ final class AudioCaptureEngine: @unchecked Sendable {
     func stopRecording() async {
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             engineQueue.async {
+                EKLog.info(.audio, "用户停止录音，正在封存当前切片")
                 self.userWantsRecording = false
                 self.updateCachedUserFlag(false)
                 self.cancelSliceTimerLocked()
@@ -216,16 +225,20 @@ final class AudioCaptureEngine: @unchecked Sendable {
     func handleInterruptionBegan(at date: Date, reason: String) {
         engineQueue.async {
             guard self.userWantsRecording else { return }
+            EKLog.warning(.audio, "引擎收到打断通知，封存当前切片", meta: "reason=\(reason)")
             self.cancelSliceTimerLocked()
             self.finalizeAndStopActiveRecorderLocked(markPendingIfCloud: true)
             self.transitionStateLocked(.interruptedWaitingResume(since: date, reason: reason))
         }
     }
 
-    /// 更新 UI 展示的重连进度。
+    /// 更新 UI 展示的重连进度（禁止覆盖已经在正常录音的状态）。
     func markRecovering(attempt: Int, maxAttempts: Int) {
         engineQueue.async {
             guard self.userWantsRecording else { return }
+            if let recorder = self.activeRecorder, recorder.isRecording {
+                return
+            }
             self.transitionStateLocked(.recovering(attempt: attempt, maxAttempts: maxAttempts))
         }
     }
@@ -239,14 +252,25 @@ final class AudioCaptureEngine: @unchecked Sendable {
                     return
                 }
                 if let recorder = self.activeRecorder, recorder.isRecording {
+                    // 确保状态机与底层录音器一致，防止卡在 .recovering 导致 30 分钟切片定时器失效
+                    if let segID = self.activeSegmentID, let startedAt = self.activeSliceStartDate {
+                        if case .recording = self.currentState {
+                            // 已经是正常录音状态
+                        } else {
+                            self.transitionStateLocked(.recording(segmentID: segID, sliceStartedAt: startedAt))
+                        }
+                    }
                     continuation.resume(returning: true)
                     return
                 }
                 do {
+                    try self.checkDiskSpaceBeforeSliceLocked()
                     try AudioSessionConfigurator.reactivateSession()
                     try self.startNewSliceLocked(config: config)
+                    EKLog.info(.recovery, "退避重连成功，已开启新切片续录")
                     continuation.resume(returning: true)
                 } catch {
+                    EKLog.warning(.recovery, "退避重连尝试失败", meta: error.localizedDescription)
                     self.finalizeAndStopActiveRecorderLocked(markPendingIfCloud: true)
                     continuation.resume(returning: false)
                 }
@@ -271,19 +295,28 @@ final class AudioCaptureEngine: @unchecked Sendable {
                     continuation.resume(returning: true)
                     return
                 }
-                // 路由切换导致录音器意外静默停止，立即无缝重建切片
-                self.onRouteOrHealthEvent?("检测到 \(reason) 后录音静默停止，正在自动续录")
+                // 路由切换导致录音器意外静默停止，先尝试内联无缝重建切片
+                EKLog.warning(.audio, "自检发现录音静默停止，尝试内联续录", meta: "trigger=\(reason)")
                 self.finalizeAndStopActiveRecorderLocked(markPendingIfCloud: true)
                 guard let config = self.activeConfig else {
+                    let message = "检测到 \(reason) 后录音停止且缺少配置，等待自动恢复"
+                    self.onRecoveryNeeded?(message)
                     continuation.resume(returning: false)
                     return
                 }
                 do {
+                    try self.checkDiskSpaceBeforeSliceLocked()
                     try AudioSessionConfigurator.reactivateSession()
                     try self.startNewSliceLocked(config: config)
+                    // 内联自愈已成功，仅发送轻量状态横幅，绝不触发退避恢复覆盖 .recording 状态
+                    EKLog.info(.audio, "自检内联续录成功", meta: "trigger=\(reason)")
+                    self.onStatusNotice?("检测到 \(reason) 后录音中断，已自动无缝续录")
                     continuation.resume(returning: true)
                 } catch {
-                    self.transitionStateLocked(.interruptedWaitingResume(since: Date(), reason: "路由切换异常：\(reason)"))
+                    let message = "路由切换异常：\(reason)"
+                    EKLog.error(.audio, "自检内联续录失败，交由退避恢复接管", error: error, meta: "trigger=\(reason)")
+                    self.transitionStateLocked(.interruptedWaitingResume(since: Date(), reason: message))
+                    self.onRecoveryNeeded?(message)
                     continuation.resume(returning: false)
                 }
             }
@@ -294,10 +327,55 @@ final class AudioCaptureEngine: @unchecked Sendable {
     func handleMediaServicesReset() {
         engineQueue.async {
             guard self.userWantsRecording else { return }
+            EKLog.error(.audio, "收到 mediaServicesWereReset，丢弃旧录音实例并准备重建")
             self.cancelSliceTimerLocked()
             // 服务已重置，旧 AVAudioRecorder 引用不可再调用 stop()，安全封存磁盘上已落盘部分
             self.finalizeMetadataOnlyAndDiscardRecorderLocked()
             self.transitionStateLocked(.interruptedWaitingResume(since: Date(), reason: "系统音频服务重启"))
+        }
+    }
+
+    // MARK: - 磁盘空间保护（仅在 `engineQueue` 执行）
+
+    private func checkDiskSpaceBeforeSliceLocked() throws {
+        guard var freeBytes = StoragePaths.availableDiskBytes() else { return }
+        let criticalThreshold: Int64 = 50 * 1024 * 1024
+        let cleanupThreshold: Int64 = 80 * 1024 * 1024
+        let warningThreshold: Int64 = 500 * 1024 * 1024
+
+        if freeBytes < cleanupThreshold {
+            EKLog.warning(.storage, "可用存储空间偏低，自动清理波形与临时缓存", meta: "free=\(Formatters.bytes(freeBytes))")
+            StoragePaths.clearWaveformCache()
+            StoragePaths.clearTempDirectory()
+            freeBytes = StoragePaths.availableDiskBytes() ?? freeBytes
+        }
+
+        if freeBytes < criticalThreshold {
+            let msg = "设备可用存储空间不足（仅剩 \(Formatters.bytes(freeBytes))），请先清理旧录音后再继续录制。"
+            EKLog.error(.storage, "磁盘空间低于安全阈值，中止开启新切片", meta: "free=\(Formatters.bytes(freeBytes))")
+            throw NSError(
+                domain: "EchoKeep.Storage",
+                code: -201,
+                userInfo: [NSLocalizedDescriptionKey: msg]
+            )
+        }
+
+        if freeBytes < warningThreshold {
+            let msg = "提醒：设备剩余空间仅 \(Formatters.bytes(freeBytes))，建议及时导出或清理。"
+            EKLog.warning(.storage, msg)
+            onStatusNotice?(msg)
+        }
+    }
+
+    // MARK: - 串行 SwiftData 写入队列辅助
+
+    private func enqueueStoreOperationLocked(_ operation: @escaping @Sendable () async -> Void) {
+        let previous = pendingStoreTask
+        pendingStoreTask = Task(priority: .utility) {
+            if let previous {
+                await previous.value
+            }
+            await operation()
         }
     }
 
@@ -354,7 +432,7 @@ final class AudioCaptureEngine: @unchecked Sendable {
 
         let initialSyncStatus: SyncStatus = isCloudAvailableProvider() ? .pendingUpload : .localOnly
         let store = self.store
-        Task(priority: .utility) {
+        enqueueStoreOperationLocked {
             _ = try? await store.insertSegment(
                 id: segmentID,
                 startDate: startDate,
@@ -365,6 +443,7 @@ final class AudioCaptureEngine: @unchecked Sendable {
             )
         }
 
+        EKLog.debug(.audio, "创建新录音切片", meta: "file=\(fileName), sync=\(initialSyncStatus.rawValue)")
         scheduleSliceTimerLocked(after: config.sliceDurationSeconds)
         transitionStateLocked(.recording(segmentID: segmentID, sliceStartedAt: startDate))
     }
@@ -375,7 +454,7 @@ final class AudioCaptureEngine: @unchecked Sendable {
         guard case .recording = currentState else { return }
 
         isRotating = true
-        let bgTaskID = beginBackgroundTaskSafe(name: "EchoKeep.SliceRotation")
+        let bgTaskHolder = beginBackgroundTaskSafe(name: "EchoKeep.SliceRotation")
         defer {
             isRotating = false
         }
@@ -384,6 +463,19 @@ final class AudioCaptureEngine: @unchecked Sendable {
         let oldSegmentID = activeSegmentID
         let oldFileName = activeFileName
         let oldStartDate = activeSliceStartDate
+
+        do {
+            try checkDiskSpaceBeforeSliceLocked()
+        } catch {
+            finalizeAndStopActiveRecorderLocked(markPendingIfCloud: true)
+            cancelSliceTimerLocked()
+            userWantsRecording = false
+            updateCachedUserFlag(false)
+            endBackgroundTaskSafe(bgTaskHolder)
+            transitionStateLocked(.error(error.localizedDescription))
+            onStatusNotice?(error.localizedDescription)
+            return
+        }
 
         let newSegmentID = UUID()
         let newStartDate = Date()
@@ -414,6 +506,7 @@ final class AudioCaptureEngine: @unchecked Sendable {
                     newRecorder = candidate
                 }
             } catch {
+                EKLog.error(.audio, "切片轮转启动新录制器失败", error: error)
                 newRecorder = nil
             }
         }
@@ -426,10 +519,10 @@ final class AudioCaptureEngine: @unchecked Sendable {
                 startDate: oldStartDate,
                 endDate: newStartDate,
                 markPendingIfCloud: true,
-                backgroundTaskID: bgTaskID
+                backgroundTaskHolder: bgTaskHolder
             )
         } else {
-            endBackgroundTaskSafe(bgTaskID)
+            endBackgroundTaskSafe(bgTaskHolder)
         }
 
         if let newRecorder {
@@ -441,7 +534,7 @@ final class AudioCaptureEngine: @unchecked Sendable {
 
             let initialSyncStatus: SyncStatus = isCloudAvailableProvider() ? .pendingUpload : .localOnly
             let store = self.store
-            Task(priority: .utility) {
+            enqueueStoreOperationLocked {
                 _ = try? await store.insertSegment(
                     id: newSegmentID,
                     startDate: newStartDate,
@@ -452,6 +545,7 @@ final class AudioCaptureEngine: @unchecked Sendable {
                 )
             }
 
+            EKLog.info(.audio, "切片轮转成功", meta: "mode=\(startedWithOverlap ? "overlap" : "sequential"), next=\(newFileName)")
             scheduleSliceTimerLocked(after: config.sliceDurationSeconds)
             transitionStateLocked(.recording(segmentID: newSegmentID, sliceStartedAt: newStartDate))
         } else {
@@ -460,8 +554,9 @@ final class AudioCaptureEngine: @unchecked Sendable {
             self.activeFileName = nil
             self.activeSliceStartDate = nil
             self.cancelSliceTimerLocked()
+            EKLog.error(.audio, "切片轮转后无可用录音器，交由退避恢复接管")
             self.transitionStateLocked(.interruptedWaitingResume(since: Date(), reason: "切片轮转重启失败"))
-            self.onRouteOrHealthEvent?("切片轮转时新录制器启动失败，交由自动恢复机制接管")
+            self.onRecoveryNeeded?("切片轮转时新录制器启动失败，交由自动恢复机制接管")
         }
     }
 
@@ -481,14 +576,14 @@ final class AudioCaptureEngine: @unchecked Sendable {
         activeSliceStartDate = nil
 
         if let oldSegmentID, let oldFileName, let oldStartDate {
-            let bgTaskID = beginBackgroundTaskSafe(name: "EchoKeep.FinalizeSlice")
+            let bgTaskHolder = beginBackgroundTaskSafe(name: "EchoKeep.FinalizeSlice")
             finalizeSegmentAsync(
                 segmentID: oldSegmentID,
                 fileName: oldFileName,
                 startDate: oldStartDate,
                 endDate: endDate,
                 markPendingIfCloud: markPendingIfCloud,
-                backgroundTaskID: bgTaskID
+                backgroundTaskHolder: bgTaskHolder
             )
         }
     }
@@ -506,14 +601,14 @@ final class AudioCaptureEngine: @unchecked Sendable {
         activeSliceStartDate = nil
 
         if let oldSegmentID, let oldFileName, let oldStartDate {
-            let bgTaskID = beginBackgroundTaskSafe(name: "EchoKeep.FinalizeAfterReset")
+            let bgTaskHolder = beginBackgroundTaskSafe(name: "EchoKeep.FinalizeAfterReset")
             finalizeSegmentAsync(
                 segmentID: oldSegmentID,
                 fileName: oldFileName,
                 startDate: oldStartDate,
                 endDate: endDate,
                 markPendingIfCloud: true,
-                backgroundTaskID: bgTaskID
+                backgroundTaskHolder: bgTaskHolder
             )
         }
     }
@@ -524,7 +619,7 @@ final class AudioCaptureEngine: @unchecked Sendable {
         startDate: Date,
         endDate: Date,
         markPendingIfCloud: Bool,
-        backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
+        backgroundTaskHolder: BackgroundTaskHolder
     ) {
         let url = StoragePaths.recordingURL(for: fileName)
         let store = self.store
@@ -534,13 +629,14 @@ final class AudioCaptureEngine: @unchecked Sendable {
         let trimOptions = self.activeConfig?.silenceTrimOptions ?? .balanced
         let trimmer = self.silenceTrimmer
 
-        Task(priority: .utility) {
+        enqueueStoreOperationLocked {
             defer {
-                self.endBackgroundTaskSafe(backgroundTaskID)
+                self.endBackgroundTaskSafe(backgroundTaskHolder)
             }
             var fileSize = StoragePaths.fileSizeBytes(at: url)
             let approxDuration = max(0, endDate.timeIntervalSince(startDate))
             if fileSize == 0 {
+                EKLog.warning(.audio, "封存时发现空切片，删除残留记录", meta: "file=\(fileName)")
                 try? await store.deleteSegment(id: segmentID)
                 return
             }
@@ -551,23 +647,31 @@ final class AudioCaptureEngine: @unchecked Sendable {
             if shouldTrimSilence {
                 let trimmedTempURL = StoragePaths.uniqueTempURL(prefix: "slice_trim", fileExtension: "m4a")
                 defer { try? FileManager.default.removeItem(at: trimmedTempURL) }
-                if let trimResult = try? await trimmer.trimSilence(
-                    inputURL: url,
-                    outputURL: trimmedTempURL,
-                    options: trimOptions
-                ) {
+                do {
+                    let trimResult = try await trimmer.trimSilence(
+                        inputURL: url,
+                        outputURL: trimmedTempURL,
+                        options: trimOptions
+                    )
                     if !trimResult.hasSpeech {
                         // 整段空白无说话：直接删除音频与数据库记录，零空间占用且不上传云端
                         try? FileManager.default.removeItem(at: url)
                         try? await store.deleteSegment(id: segmentID)
+                        EKLog.info(.processing, "纯空白切片已自动删除", meta: "file=\(fileName), dur=\(String(format: "%.1f", approxDuration))s")
                         return
                     }
                     if trimResult.wasTrimmed,
                        let producedURL = trimResult.outputURL,
                        FileManager.default.fileExists(atPath: producedURL.path) {
                         let fm = FileManager.default
-                        try? fm.removeItem(at: url)
-                        if (try? fm.moveItem(at: producedURL, to: url)) != nil {
+                        // 原子替换原文件：若替换失败则完整保留原始录音，杜绝先删后移导致丢录音
+                        do {
+                            _ = try fm.replaceItemAt(
+                                url,
+                                withItemAt: producedURL,
+                                backupItemName: nil,
+                                options: []
+                            )
                             StoragePaths.applyBackgroundWritableProtection(to: url)
                             try? fm.removeItem(at: StoragePaths.waveformCacheURL(for: segmentID))
                             fileSize = StoragePaths.fileSizeBytes(at: url)
@@ -577,8 +681,13 @@ final class AudioCaptureEngine: @unchecked Sendable {
                             segmentNote = rmM > 0
                                 ? "已切除空白 \(rmM)m \(String(format: "%02d", rmS))s"
                                 : "已切除空白 \(rmS)s"
+                            EKLog.info(.processing, "切片封存去静音完成", meta: "file=\(fileName), removed=\(removedSecs)s, size=\(fileSize)")
+                        } catch {
+                            EKLog.error(.storage, "原子替换去静音切片失败，已保留原始录音", error: error, meta: "file=\(fileName)")
                         }
                     }
+                } catch {
+                    EKLog.error(.processing, "切片封存去静音失败，已保留原始录音", error: error, meta: "file=\(fileName)")
                 }
             }
 
@@ -595,7 +704,10 @@ final class AudioCaptureEngine: @unchecked Sendable {
                 syncStatus: syncStatus,
                 note: segmentNote
             ) {
+                EKLog.info(.audio, "切片封存完成", meta: "file=\(fileName), dur=\(String(format: "%.1f", finalDuration))s, size=\(fileSize)")
                 callback?(finalized)
+            } else {
+                EKLog.error(.storage, "切片封存写入数据库失败", meta: "file=\(fileName)")
             }
         }
     }
@@ -640,9 +752,10 @@ final class AudioCaptureEngine: @unchecked Sendable {
             guard recorder === self.activeRecorder, self.userWantsRecording else { return }
             self.cancelSliceTimerLocked()
             let reason = "硬件编码异常：\(error?.localizedDescription ?? "未知错误")"
+            EKLog.error(.audio, reason, error: error)
             self.finalizeAndStopActiveRecorderLocked(markPendingIfCloud: true)
             self.transitionStateLocked(.interruptedWaitingResume(since: Date(), reason: reason))
-            self.onRouteOrHealthEvent?(reason)
+            self.onRecoveryNeeded?(reason)
         }
     }
 
@@ -651,48 +764,36 @@ final class AudioCaptureEngine: @unchecked Sendable {
             guard recorder === self.activeRecorder, self.userWantsRecording, !self.isRotating else { return }
             if !successfully {
                 self.cancelSliceTimerLocked()
+                EKLog.warning(.audio, "AVAudioRecorder 异常结束，准备自动恢复")
                 self.finalizeAndStopActiveRecorderLocked(markPendingIfCloud: true)
                 self.transitionStateLocked(.interruptedWaitingResume(since: Date(), reason: "录音意外中止"))
-                self.onRouteOrHealthEvent?("AVAudioRecorder 异常结束，准备自动恢复")
+                self.onRecoveryNeeded?("AVAudioRecorder 异常结束，准备自动恢复")
             }
         }
     }
 
     // MARK: - 后台任务保护（确保切片封存与数据库写入完整）
 
-    /// 后台切换切片时避免调用 `DispatchQueue.main.sync` 造成极端死锁；
-    /// 已改为仅在主线程直调，非主线程安全同步或异步兜底。
-    private func beginBackgroundTaskSafe(name: String) -> UIBackgroundTaskIdentifier {
+    /// `UIApplication.beginBackgroundTask` 与 `endBackgroundTask` 在 iOS 上均为线程安全接口，
+    /// 直接调用以杜绝 `DispatchQueue.main.sync` 阻塞硬件切片交接或引发死锁，并通过 `BackgroundTaskHolder`
+    /// 确保每个任务 ID 至多结束一次。
+    private func beginBackgroundTaskSafe(name: String) -> BackgroundTaskHolder {
         let holder = BackgroundTaskHolder()
-        if Thread.isMainThread {
-            holder.id = UIApplication.shared.beginBackgroundTask(withName: name) {
-                let expired = holder.take()
-                if expired != .invalid {
-                    UIApplication.shared.endBackgroundTask(expired)
-                }
-            }
-        } else {
-            DispatchQueue.main.sync {
-                holder.id = UIApplication.shared.beginBackgroundTask(withName: name) {
-                    let expired = holder.take()
-                    if expired != .invalid {
-                        UIApplication.shared.endBackgroundTask(expired)
-                    }
-                }
+        let taskID = UIApplication.shared.beginBackgroundTask(withName: name) {
+            let expired = holder.take()
+            if expired != .invalid {
+                EKLog.warning(.audio, "后台任务即将超时，提前结束", meta: "name=\(name)")
+                UIApplication.shared.endBackgroundTask(expired)
             }
         }
-        return holder.current()
+        holder.id = taskID
+        return holder
     }
 
-    private func endBackgroundTaskSafe(_ identifier: UIBackgroundTaskIdentifier) {
+    private func endBackgroundTaskSafe(_ holder: BackgroundTaskHolder) {
+        let identifier = holder.take()
         guard identifier != .invalid else { return }
-        if Thread.isMainThread {
-            UIApplication.shared.endBackgroundTask(identifier)
-        } else {
-            DispatchQueue.main.async {
-                UIApplication.shared.endBackgroundTask(identifier)
-            }
-        }
+        UIApplication.shared.endBackgroundTask(identifier)
     }
 }
 

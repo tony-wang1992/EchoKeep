@@ -28,13 +28,17 @@ struct RecordView: View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: 22) {
-                    // 状态提示横幅（如有）
+                    // 状态提示横幅（如有，支持关闭；严重告警使用红色）
                     if let banner = coordinator.lastStatusBanner {
-                        statusBanner(text: banner, color: .orange)
+                        statusBanner(
+                            text: banner,
+                            color: coordinator.lastStatusBannerIsCritical ? .red : .orange,
+                            dismissible: true
+                        )
                     }
 
                     if let toast = coordinator.lastBookmarkToast {
-                        statusBanner(text: toast, color: Color("AccentColor"))
+                        statusBanner(text: toast, color: Color("AccentColor"), dismissible: false)
                     }
 
                     // 超大核心状态指示环
@@ -71,9 +75,17 @@ struct RecordView: View {
             }
             .navigationTitle("EchoKeep")
             .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
+                ToolbarItemGroup(placement: .topBarTrailing) {
                     NavigationLink {
-                        InterruptionLogView()
+                        DiagnosticLogView(coordinator: coordinator)
+                    } label: {
+                        Image(systemName: coordinator.diagnosticWarningCount > 0 ? "exclamationmark.bubble.fill" : "stethoscope")
+                            .foregroundStyle(coordinator.diagnosticWarningCount > 0 ? Color.orange : Color.primary)
+                    }
+                    .accessibilityLabel("运行诊断与日志")
+
+                    NavigationLink {
+                        InterruptionLogView(coordinator: coordinator)
                     } label: {
                         Image(systemName: "clock.arrow.circlepath")
                     }
@@ -353,14 +365,26 @@ struct RecordView: View {
         }
     }
 
-    private func statusBanner(text: String, color: Color) -> some View {
+    private func statusBanner(text: String, color: Color, dismissible: Bool) -> some View {
         HStack(spacing: 8) {
-            Image(systemName: "info.circle.fill")
+            Image(systemName: color == .red ? "exclamationmark.octagon.fill" : "info.circle.fill")
                 .foregroundStyle(color)
             Text(text)
                 .font(.caption)
                 .foregroundStyle(.primary)
             Spacer()
+            if dismissible {
+                Button {
+                    coordinator.dismissStatusBanner()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .padding(4)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("关闭提示")
+            }
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 10)

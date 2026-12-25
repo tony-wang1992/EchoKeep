@@ -29,14 +29,24 @@ struct EchoKeepApp: App {
         do {
             let container = try ModelContainer(for: schema, configurations: [config])
             self.modelContainer = container
-            self._coordinator = State(initialValue: AppCoordinator(modelContainer: container))
+            self._coordinator = State(initialValue: AppCoordinator(
+                modelContainer: container,
+                isUsingFallbackStore: false,
+                databaseInitError: nil
+            ))
         } catch {
             // 极罕见数据库损坏兜底：保留错误说明并尝试内存容器防止白屏闪退
+            let errorDetail = error.localizedDescription
+            EKLog.error(.storage, "持久化 SwiftData 容器初始化失败，已降级为内存容器", error: error)
             let fallbackConfig = ModelConfiguration(schema: schema, isStoredInMemoryOnly: true, cloudKitDatabase: .none)
             let fallback = (try? ModelContainer(for: schema, configurations: [fallbackConfig]))
                 ?? { fatalError("无法初始化 SwiftData 容器：\(error)") }()
             self.modelContainer = fallback
-            self._coordinator = State(initialValue: AppCoordinator(modelContainer: fallback))
+            self._coordinator = State(initialValue: AppCoordinator(
+                modelContainer: fallback,
+                isUsingFallbackStore: true,
+                databaseInitError: errorDetail
+            ))
         }
     }
 

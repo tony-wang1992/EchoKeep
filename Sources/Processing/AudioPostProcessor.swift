@@ -68,7 +68,7 @@ final class NativeSpeechIsolationProcessor: AudioPostProcessor {
         request.windowDuration = CMTime(seconds: 2.0, preferredTimescale: 600)
         request.overlapFactor = 0.25
 
-        return try await withCheckedThrowingContinuation { continuation in
+        let regions = try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<[MusicRegion], Error>) in
             let observer = MusicAnalysisObserver(
                 musicIdentifiers: Self.musicIdentifiers,
                 confidenceThreshold: 0.45
@@ -82,6 +82,8 @@ final class NativeSpeechIsolationProcessor: AudioPostProcessor {
                 observer.finish(with: .failure(error))
             }
         }
+        EKLog.info(.processing, "SoundAnalysis 音乐区间检测完成", meta: "file=\(url.lastPathComponent), regions=\(regions.count)")
+        return regions
     }
 
     func enhanceSpeech(
@@ -156,6 +158,7 @@ final class NativeSpeechIsolationProcessor: AudioPostProcessor {
             paramTree.parameter(withAddress: AUParameterAddress(kDynamicsProcessorParam_OverallGain))?.value = 3.0
         }
 
+        EKLog.info(.processing, "开始离线人声增强", meta: "file=\(inputURL.lastPathComponent), sr=\(Int(sourceFormat.sampleRate))")
         let outputFile = try AVAudioFile(
             forWriting: tempCAF,
             settings: engine.manualRenderingFormat.settings
@@ -246,6 +249,7 @@ final class NativeSpeechIsolationProcessor: AudioPostProcessor {
         }
 
         StoragePaths.applyBackgroundWritableProtection(to: outputURL)
+        EKLog.info(.processing, "离线人声增强完成", meta: "file=\(outputURL.lastPathComponent), size=\(StoragePaths.fileSizeBytes(at: outputURL))")
         progress?(1.0)
         return outputURL
     }

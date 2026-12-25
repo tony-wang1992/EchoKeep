@@ -6,20 +6,56 @@ struct TranscriptReaderView: View {
     let item: ExportedItemSnapshot
 
     @State private var fullText: String = ""
+    @State private var searchText: String = ""
+    @State private var onlyMatchingLines: Bool = false
     @State private var showShareSheet = false
     @State private var copiedHint: String?
+
+    private var displayedText: String {
+        let trimmedQuery = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard onlyMatchingLines, !trimmedQuery.isEmpty else { return fullText }
+        let lowered = trimmedQuery.lowercased()
+        let matches = fullText
+            .components(separatedBy: "\n")
+            .filter { $0.lowercased().contains(lowered) }
+        return matches.isEmpty ? "（未找到包含「\(trimmedQuery)」的内容）" : matches.joined(separator: "\n")
+    }
+
+    private var matchingLineCount: Int {
+        let trimmedQuery = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedQuery.isEmpty else { return 0 }
+        let lowered = trimmedQuery.lowercased()
+        return fullText.components(separatedBy: "\n").filter { $0.lowercased().contains(lowered) }.count
+    }
 
     var body: some View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
+                    HStack(spacing: 10) {
+                        Text("共 \(fullText.count) 字")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                        if !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            Text("命中 \(matchingLineCount) 行")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(Color("AccentColor"))
+                            Spacer()
+                            Toggle("仅看命中行", isOn: $onlyMatchingLines)
+                                .toggleStyle(.button)
+                                .controlSize(.mini)
+                        } else {
+                            Spacer()
+                        }
+                    }
+
                     if let copiedHint {
                         Label(copiedHint, systemImage: "checkmark.circle.fill")
                             .font(.caption)
                             .foregroundStyle(Color("AccentColor"))
                     }
 
-                    Text(fullText.isEmpty ? "（文件内容为空或无法读取）" : fullText)
+                    Text(displayedText.isEmpty ? "（文件内容为空或无法读取）" : displayedText)
                         .font(.system(.body, design: .default))
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -28,6 +64,7 @@ struct TranscriptReaderView: View {
             }
             .navigationTitle(item.title)
             .navigationBarTitleDisplayMode(.inline)
+            .searchable(text: $searchText, prompt: "检索逐字稿关键词")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("关闭") { dismiss() }

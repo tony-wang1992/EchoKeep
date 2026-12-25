@@ -2,6 +2,28 @@
 
 本项目遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/) 语义化版本规范。
 
+## [v1.1.0] - 2026-12-25
+
+### 🛠 关键 BUG 修复
+- **消除后台切片轮转死锁风险**：移除 `AudioCaptureEngine.beginBackgroundTaskSafe` 中的 `DispatchQueue.main.sync`，改用原子 `BackgroundTaskHolder.take()` 防止后台任务双重结束竞态。
+- **修复自愈后卡在 `.recovering` 状态**：拆分 `onStatusNotice` 与 `onRecoveryNeeded` 回调；当路由切换自检内联续录成功时不再触发退避恢复覆盖 `.recording` 状态，保障后续 30 分钟自动切片定时器正常执行。
+- **杜绝切片去静音丢录音风险**：`finalizeSegmentAsync` 改为原子 `FileManager.replaceItemAt`，失败时完整保留原始录音；`SilenceTrimmerService.readFrameEnergiesDB` 新增 `reader.status == .failed` 检查，避免读取错误截断音频。
+- **修复 SwiftData 切片写入竞态**：`AudioCaptureEngine` 通过串行 `pendingStoreTask` 严格保证 `insertSegment` 先于 `finalizeSegment` / `deleteSegment` 完成。
+- **修复预去静音切片子时段导出失败与时间戳偏移**：新增 `AudioTimelineMap`，支持预去静音压缩切片按比例映射偏移，并在跨中断空窗/消除空白后将逐字稿 `[HH:MM:SS]` 精准映射回真实墙钟时间；同步修正 `estimateSizeBytes` 体积估算。
+- **修复超过 50 MB 分段导出丢文件**：新增 `DocumentExportSheet`（`UIDocumentPickerViewController` 多文件导出），确保 `Part1..N` 全部保存到「文件/iCloud 云盘」。
+- **修复静音键下试听无声与按钮卡住**：新增 `AudioPlaybackController`，非录音态自动切换 `.playback` 会话并监听 `AVPlayerItemDidPlayToEndTime` 自动复位。
+- **修复时间轴切换日期越界、冷启动 iCloud Wi-Fi 误判、下载超时静默返回、LAME 负错误码及 `DateFormatter` 12 小时制问题**。
+
+### ✨ 新增与体验优化
+- **极低功耗运行诊断与日志系统（`DiagnosticLogger` + `DiagnosticLogView`）**：
+  - 内存环形缓冲（250 条，低内存自动裁剪至 60 条）+ 3 秒合并批量落盘 + 512 KB 自动轮转（总占用 ≤ 1 MB），同步桥接系统 `os.Logger`。
+  - 支持一键系统健康自检（麦克风、离线语言包、数据库、可用空间、音频会话、扩展模块）、级别/分类/关键词筛选、复制以及导出完整 `.log` 诊断报告。
+  - 启动时检测磁盘可用空间与未闭环历史中断记录；录音引擎在 `< 80 MB` 时自动清理缓存、`< 50 MB` 安全停止并告警。
+- **离线转文字自然分句与书签附带**：50 秒识别分片按自然停顿与句末标点自动拆句，导出 Markdown / TXT 时自动附带选段内书签记录。
+- **回放倍速与进度拖动**：时间轴试听与「已导出」音频回放均支持拖动进度条与 `1.0x / 1.25x / 1.5x / 2.0x` 倍速切换。
+- **时间轴与已导出增强**：显示当前录制中切片的实时状态/时长/大小；新增「近 15/30/60 分钟」快捷选段、书签编辑/删除、已完成切片删除；导出面板新增「同时在『已导出』保留副本」开关；「已导出」与逐字稿阅读器支持关键词搜索、命中筛选与字数统计。
+- **CI 自动版本号打包**：`.github/workflows/build-ipa.yml` 动态读取 `CFBundleShortVersionString` 生成对应版本 IPA 与校验文件。
+
 ## [v1.0.1] - 2026-12-21
 
 ### ✨ 新增

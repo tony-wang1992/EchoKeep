@@ -8,7 +8,7 @@
 
 面向**个人自签安装长期日常使用**（不上架 App Store），支持智能「仅保留说话片段 · 消除空白静音」、通话打断四重自动恢复、音乐共存、iCloud 容错降级与主流 AI 工具一键导出。
 
-[![Version](https://img.shields.io/badge/version-v1.0.1-3ddaa0?style=flat-square)](https://github.com/tony-wang1992/EchoKeep/releases/latest)
+[![Version](https://img.shields.io/badge/version-v1.1.0--dev-3ddaa0?style=flat-square)](CHANGELOG.md)
 [![Platform](https://img.shields.io/badge/iOS-17.0%2B-007aff?style=flat-square)](https://github.com/tony-wang1992/EchoKeep)
 [![Swift](https://img.shields.io/badge/Swift-5.9%2B-f05138?style=flat-square)](https://swift.org)
 [![Build](https://github.com/tony-wang1992/EchoKeep/actions/workflows/build-ipa.yml/badge.svg)](https://github.com/tony-wang1992/EchoKeep/actions/workflows/build-ipa.yml)
@@ -24,7 +24,9 @@
 
 > **稳定性与不丢录音 > 极致省电与低发热 > 极低内存防 Jetsam > 通话打断后自动无缝恢复 > 灵活导出与主流 AI 工具兼容**
 
-## ✨ 下载最新版本（v1.0.1）
+## ✨ 下载最新预构建版本（v1.0.1）
+
+> 源码已升级至 **v1.1.0**（新增极低功耗运行诊断与日志系统、多处关键稳定性修复、`AudioTimelineMap` 精准时间映射、回放倍速与进度拖动等，详见 [更新日志](CHANGELOG.md)）。以下为当前已发布的最新预构建 Release 包：
 
 | 文件 | 说明 | 大小 | SHA-256 |
 |---|---|---|---|
@@ -62,6 +64,11 @@
 - **离线语音增强与 CoreML 插槽**：`SoundAnalysis` 音乐打标 + `AVAudioEngine` 离线带通滤波（100Hz–4000Hz）与动态降噪；预留 `CoreMLSpeechSeparator` 深度学习人声分离模型插槽。
 - **双模式 iCloud 容错**：付费开发者账号自动同步至 `iCloud Drive/Documents/Recordings/YYYY-MM-DD/`；免费 7 天自签无 iCloud 权限时自动优雅降级纯本地（不启动 `NWPathMonitor`，不崩溃不阻塞）。
 - **跨切片无缝拼接与 AI 导出**：`AVMutableComposition` 输出 **M4A / MP3（LAME） / AI 总结稿 `.md` / 纯文本 `.txt`**；超过 50 MB 自动按 45 MB 分段提示；离线转文字强制 `requiresOnDeviceRecognition = true`，自动 50 秒切片绕过苹果 1 分钟限制。
+
+### 6. 运行诊断与日志系统（v1.1.0 新增）
+- **极低功耗合并落盘**：`DiagnosticLogger` 采用 250 条内存环形缓冲 + 3 秒延迟批量写入 + 512 KB 双文件轮转（总占用 ≤ 1 MB），同步桥接系统 `os.Logger`。
+- **一键健康自检与报告导出**：检查麦克风、离线语言包、数据库状态、剩余空间、音频会话与扩展模块，支持按级别/分类/关键词筛选并一键导出完整 `.log` 诊断报告。
+- **体验增强**：时间轴试听与已导出回放支持进度拖动与 `1.0x–2.0x` 倍速；离线转文字自动按自然停顿分句并附带选段书签；支持超过 50 MB 多文件一次保存到「文件/iCloud 云盘」。
 
 ## 📦 安装方式
 

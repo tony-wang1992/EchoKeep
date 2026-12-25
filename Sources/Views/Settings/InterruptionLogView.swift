@@ -2,6 +2,7 @@ import SwiftData
 import SwiftUI
 
 struct InterruptionLogView: View {
+    @Bindable var coordinator: AppCoordinator
     @Query(sort: \InterruptionEvent.beganAt, order: .reverse) private var events: [InterruptionEvent]
     @Environment(\.modelContext) private var modelContext
 
@@ -58,13 +59,23 @@ struct InterruptionLogView: View {
         .navigationTitle("中断与恢复日志")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                NavigationLink {
+                    DiagnosticLogView(coordinator: coordinator)
+                } label: {
+                    Image(systemName: "stethoscope")
+                }
+                .accessibilityLabel("运行诊断与日志")
+            }
             if !events.isEmpty {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("清空", role: .destructive) {
+                        let count = events.count
                         for ev in events {
                             modelContext.delete(ev)
                         }
                         try? modelContext.save()
+                        EKLog.info(.recovery, "用户手动清空打断与恢复日志", meta: "count=\(count)")
                     }
                 }
             }

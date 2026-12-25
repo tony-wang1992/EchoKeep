@@ -2,35 +2,26 @@ import Foundation
 
 /// 全局缓存格式化器，避免在 SwiftUI body 刷新中重复创建 `DateFormatter`。
 enum Formatters {
-    static let timeHMS: DateFormatter = {
+    private static func makePOSIXFormatter(_ format: String) -> DateFormatter {
         let f = DateFormatter()
-        f.dateFormat = "HH:mm:ss"
+        f.calendar = Calendar(identifier: .gregorian)
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.timeZone = .current
+        f.dateFormat = format
         return f
-    }()
+    }
 
-    static let timeHM: DateFormatter = {
-        let f = DateFormatter()
-        f.dateFormat = "HH:mm"
-        return f
-    }()
+    static let timeHMS: DateFormatter = makePOSIXFormatter("HH:mm:ss")
 
-    static let dateYMD: DateFormatter = {
-        let f = DateFormatter()
-        f.dateFormat = "yyyy-MM-dd"
-        return f
-    }()
+    static let timeHM: DateFormatter = makePOSIXFormatter("HH:mm")
 
-    static let dateShortMD: DateFormatter = {
-        let f = DateFormatter()
-        f.dateFormat = "MM月dd日"
-        return f
-    }()
+    static let dateYMD: DateFormatter = makePOSIXFormatter("yyyy-MM-dd")
 
-    static let dateTimeFull: DateFormatter = {
-        let f = DateFormatter()
-        f.dateFormat = "yyyy-MM-dd HH:mm:ss"
-        return f
-    }()
+    static let dateShortMD: DateFormatter = makePOSIXFormatter("MM月dd日")
+
+    static let dateTimeFull: DateFormatter = makePOSIXFormatter("yyyy-MM-dd HH:mm:ss")
+
+    static let logTimestamp: DateFormatter = makePOSIXFormatter("yyyy-MM-dd HH:mm:ss.SSS")
 
     static let byteCount: ByteCountFormatter = {
         let f = ByteCountFormatter()

@@ -137,6 +137,8 @@ final class AppSettings {
         static let keepSpeechOnlyWhileRecording = "ek.keepSpeechOnlyWhileRecording"
         static let silenceTrimSensitivityRaw = "ek.silenceTrimSensitivityRaw"
         static let trimSilenceOnExportByDefault = "ek.trimSilenceOnExportByDefault"
+        static let verboseDiagnosticLogging = "ek.verboseDiagnosticLogging"
+        static let keepCopyInAppLibraryOnExternalExport = "ek.keepCopyInAppLibraryOnExternalExport"
     }
 
     static let sliceDurationOptions: [Int] = [15, 30, 60]
@@ -215,6 +217,19 @@ final class AppSettings {
     /// 导出时默认是否自动消除空白无说话区间。
     var trimSilenceOnExportByDefault: Bool {
         didSet { defaults.set(trimSilenceOnExportByDefault, forKey: Keys.trimSilenceOnExportByDefault) }
+    }
+
+    /// 是否开启详细调试级日志（Debug，排查问题时开启，日常默认关闭以保持极低开销）。
+    var verboseDiagnosticLogging: Bool {
+        didSet {
+            defaults.set(verboseDiagnosticLogging, forKey: Keys.verboseDiagnosticLogging)
+            DiagnosticLogger.shared.minimumLevel = verboseDiagnosticLogging ? .debug : .info
+        }
+    }
+
+    /// 导出到「文件/iCloud」或分享时，是否同时在 App 内「已导出」保留一份副本。
+    var keepCopyInAppLibraryOnExternalExport: Bool {
+        didSet { defaults.set(keepCopyInAppLibraryOnExternalExport, forKey: Keys.keepCopyInAppLibraryOnExternalExport) }
     }
 
     var silenceTrimSensitivity: SilenceTrimSensitivity {
@@ -320,5 +335,15 @@ final class AppSettings {
         self.keepSpeechOnlyWhileRecording = defaults.bool(forKey: Keys.keepSpeechOnlyWhileRecording)
         self.silenceTrimSensitivityRaw = defaults.string(forKey: Keys.silenceTrimSensitivityRaw) ?? SilenceTrimSensitivity.balanced.rawValue
         self.trimSilenceOnExportByDefault = defaults.bool(forKey: Keys.trimSilenceOnExportByDefault)
+
+        let verbose = defaults.bool(forKey: Keys.verboseDiagnosticLogging)
+        self.verboseDiagnosticLogging = verbose
+        DiagnosticLogger.shared.minimumLevel = verbose ? .debug : .info
+
+        if defaults.object(forKey: Keys.keepCopyInAppLibraryOnExternalExport) != nil {
+            self.keepCopyInAppLibraryOnExternalExport = defaults.bool(forKey: Keys.keepCopyInAppLibraryOnExternalExport)
+        } else {
+            self.keepCopyInAppLibraryOnExternalExport = true
+        }
     }
 }

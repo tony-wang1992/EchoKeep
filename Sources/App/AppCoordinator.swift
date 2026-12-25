@@ -29,6 +29,8 @@ final class AppCoordinator {
     let engine: AudioCaptureEngine
     let recoveryManager: InterruptionRecoveryManager
     let exportEngine: ExportEngine
+    let isUsingFallbackStore: Bool
+    let databaseInitError: String?
 
     // MARK: - 视图状态
 
@@ -48,6 +50,8 @@ final class AppCoordinator {
     var liveLevelDB: Float = -60
     var liveDisplayTick: Date = Date()
     var lastStatusBanner: String?
+    var lastStatusBannerIsCritical: Bool = false
+    var diagnosticWarningCount: Int = 0
 
     var cloudAvailability: CloudAvailability = .unavailableSideloadMode
     var pendingSyncCount: Int = 0
@@ -71,7 +75,14 @@ final class AppCoordinator {
         }
     }
 
-    init(modelContainer: ModelContainer) {
+    init(
+        modelContainer: ModelContainer,
+        isUsingFallbackStore: Bool = false,
+        databaseInitError: String? = nil
+    ) {
+        self.isUsingFallbackStore = isUsingFallbackStore
+        self.databaseInitError = databaseInitError
+
         let settings = AppSettings()
         let store = RecordingStoreActor(modelContainer: modelContainer)
         let cloudSync = CloudSyncManager(store: store)
@@ -126,10 +137,21 @@ final class AppCoordinator {
             }
         }
 
-        engine.onRouteOrHealthEvent = { [weak self] message in
+        engine.onStatusNotice = { [weak self] message in
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                self.lastStatusBannerIsCritical = message.contains("空间不足")
                 self.lastStatusBanner = message
+                self.refreshDiagnosticWarningCount()
+            }
+        }
+
+        engine.onRecoveryNeeded = { [weak self] message in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.lastStatusBannerIsCritical = false
+                self.lastStatusBanner = message
+                self.refreshDiagnosticWarningCount()
                 self.recoveryManager.requestRecovery(
                     reason: message,
                     source: "引擎健康自检",
@@ -146,16 +168,19 @@ final class AppCoordinator {
             self?.timelineRefreshToken = UUID()
         }
 
-        // 系统低内存告警时主动释放波形内存缓存与过期临时文件，降低 Jetsam 回收风险
+        // 系统低内存告警时主动释放波形内存缓存、裁剪内存日志并清理过期临时文件，降低 Jetsam 回收风险
         memoryWarningToken = NotificationCenter.default.addObserver(
             forName: UIApplication.didReceiveMemoryWarningNotification,
             object: nil,
             queue: .main
         ) { [weak self] _ in
+            EKLog.warning(.app, "收到系统低内存告警 (didReceiveMemoryWarning)，立即释放缓存")
+            DiagnosticLogger.shared.trimMemoryCache()
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 await self.waveformCache.invalidateMemoryCache()
                 StoragePaths.purgeStaleTempFiles(olderThanHours: 0.5)
+                self.refreshDiagnosticWarningCount()
             }
         }
     }
@@ -169,15 +194,42 @@ final class AppCoordinator {
         StoragePaths.bootstrapAllDirectories()
         StoragePaths.purgeStaleTempFiles(olderThanHours: 6)
 
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.1.0"
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "3"
+        let osVersion = UIDevice.current.systemVersion
+        EKLog.info(.app, "EchoKeep 启动初始化", meta: "ver=\(version)(\(build)), iOS=\(osVersion), debugLog=\(settings.verboseDiagnosticLogging)")
+
+        if isUsingFallbackStore {
+            lastStatusBannerIsCritical = true
+            lastStatusBanner = "警告：本地数据库初始化失败，当前处于临时内存模式（重启将丢失记录）"
+            EKLog.error(.storage, "启动时数据库处于内存降级模式", meta: databaseInitError)
+        }
+
         recoveryManager.startMonitoring()
         activeAudioRoute = AudioSessionConfigurator.currentInputRouteSummary()
         coreMLModelName = CoreMLSpeechSeparator().installedModelDisplayName
 
-        // 修复异常退出残留切片
-        _ = try? await store.repairOrphanedSegments(excluding: engine.currentSegmentID)
-
-        // 检测 iCloud 权限（无权限自动优雅降级）
+        // 先检测 iCloud 权限，再执行孤儿切片修复以赋予准确的初始 syncStatus
         cloudAvailability = await cloudSync.detectAvailability()
+
+        // 修复异常退出残留的未闭环中断记录与孤儿切片
+        _ = try? await store.repairStaleInterruptions()
+        _ = try? await store.repairOrphanedSegments(
+            excluding: engine.currentSegmentID,
+            isCloudAvailable: cloudAvailability.isAvailable
+        )
+
+        if let freeBytes = StoragePaths.availableDiskBytes() {
+            let levelText = Formatters.bytes(freeBytes)
+            if freeBytes < 80 * 1024 * 1024 {
+                EKLog.error(.storage, "启动检测可用空间极低", meta: "free=\(levelText)")
+                lastStatusBannerIsCritical = true
+                lastStatusBanner = "设备剩余空间仅 \(levelText)，请立即清理以免影响录音"
+            } else {
+                EKLog.info(.storage, "启动存储检查完成", meta: "free=\(levelText)")
+            }
+        }
+
         await refreshTodayMetrics()
         await refreshPendingSyncCount()
 
@@ -186,9 +238,14 @@ final class AppCoordinator {
 
         // 若上次被系统异常回收前用户正在录音且已获麦克风权限，可提醒用户恢复
         if settings.wasRecordingBeforeTermination {
-            lastStatusBanner = "检测到上次录音因系统回收而中断，请点击开始继续录制"
+            if lastStatusBanner == nil {
+                lastStatusBannerIsCritical = false
+                lastStatusBanner = "检测到上次录音因系统回收而中断，请点击开始继续录制"
+            }
+            EKLog.warning(.app, "检测到上次会话未正常停止录音（可能被系统回收或强杀）")
             settings.wasRecordingBeforeTermination = false
         }
+        refreshDiagnosticWarningCount()
     }
 
     // MARK: - scenePhase 驱动的零后台 UI 开关
@@ -212,7 +269,8 @@ final class AppCoordinator {
             stopForegroundMeteringLoop()
             engine.setMeteringActive(false)
             if phase == .background {
-                // 切入后台后主动释放波形内存缓存（磁盘 .wf 缓存仍保留，回前台毫秒级恢复）
+                // 切入后台后刷盘运行日志并释放波形内存缓存（磁盘 .wf 缓存仍保留，回前台毫秒级恢复）
+                DiagnosticLogger.shared.flushNow()
                 Task { await self.waveformCache.invalidateMemoryCache() }
             }
         @unknown default:
@@ -284,14 +342,18 @@ final class AppCoordinator {
         }
 
         lastStatusBanner = nil
+        lastStatusBannerIsCritical = false
         do {
             try await engine.startRecording(config: settings.recordingConfig)
             settings.wasRecordingBeforeTermination = true
             activeAudioRoute = AudioSessionConfigurator.currentInputRouteSummary()
             liveDisplayTick = Date()
             await refreshTodayMetrics()
+            refreshDiagnosticWarningCount()
         } catch {
+            lastStatusBannerIsCritical = true
             lastStatusBanner = "启动失败：\(error.localizedDescription)"
+            refreshDiagnosticWarningCount()
         }
     }
 
@@ -385,5 +447,14 @@ final class AppCoordinator {
     /// 供设置页刷新本地已安装 CoreML 模型信息
     func refreshCoreMLModelStatus() {
         coreMLModelName = CoreMLSpeechSeparator().installedModelDisplayName
+    }
+
+    func refreshDiagnosticWarningCount() {
+        diagnosticWarningCount = DiagnosticLogger.shared.warningAndErrorCount()
+    }
+
+    func dismissStatusBanner() {
+        lastStatusBanner = nil
+        lastStatusBannerIsCritical = false
     }
 }

@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 import SwiftData
 
@@ -99,12 +100,14 @@ actor RecordingStoreActor {
             predicate: #Predicate { $0.id == id }
         )
         if let model = try modelContext.fetch(descriptor).first {
-            if !model.fileName.isEmpty {
-                try? FileManager.default.removeItem(at: StoragePaths.recordingURL(for: model.fileName))
+            let fileName = model.fileName
+            if !fileName.isEmpty {
+                try? FileManager.default.removeItem(at: StoragePaths.recordingURL(for: fileName))
                 try? FileManager.default.removeItem(at: StoragePaths.waveformCacheURL(for: model.id))
             }
             modelContext.delete(model)
             try modelContext.save()
+            EKLog.info(.storage, "已删除切片记录", meta: "id=\(id.uuidString.prefix(8)), file=\(fileName)")
         }
     }
 
@@ -169,33 +172,62 @@ actor RecordingStoreActor {
     }
 
     /// 修复因系统强杀/崩溃而未能正确封存的切片（`duration == 0` 且非当前录制切片）。
-    func repairOrphanedSegments(excluding activeSegmentID: UUID?) throws -> Int {
+    func repairOrphanedSegments(excluding activeSegmentID: UUID?, isCloudAvailable: Bool) async throws -> Int {
         let recordingRaw = SegmentType.recording.rawValue
         let descriptor = FetchDescriptor<RecordingSegment>(
             predicate: #Predicate { $0.segmentTypeRaw == recordingRaw && $0.duration == 0 }
         )
         let orphans = try modelContext.fetch(descriptor).filter { $0.id != activeSegmentID }
         var repaired = 0
+        var removed = 0
         for model in orphans {
             let url = StoragePaths.recordingURL(for: model.fileName)
             let size = StoragePaths.fileSizeBytes(at: url)
             if size > 0 {
                 let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
                 let modified = (attrs?[.modificationDate] as? Date) ?? model.startDate
-                model.endDate = max(model.startDate, modified)
-                let approxDuration = max(0, model.endDate.timeIntervalSince(model.startDate))
-                model.duration = approxDuration
+                let asset = AVURLAsset(url: url)
+                let measured = (try? await asset.load(.duration).seconds) ?? 0
+                let fallbackDuration = max(0, modified.timeIntervalSince(model.startDate))
+                let finalDuration = (measured.isFinite && measured > 0.1) ? measured : fallbackDuration
+                model.endDate = max(model.startDate, model.startDate.addingTimeInterval(finalDuration))
+                model.duration = finalDuration
                 model.fileSize = size
-                model.syncStatus = .pendingUpload
+                model.syncStatus = isCloudAvailable ? .pendingUpload : .localOnly
+                if model.note.isEmpty {
+                    model.note = "已自动修复异常退出切片"
+                }
                 repaired += 1
+                EKLog.warning(.storage, "自动修复未封存切片", meta: "file=\(model.fileName), dur=\(String(format: "%.1f", finalDuration))s, size=\(size)")
             } else {
+                EKLog.warning(.storage, "清理空文件残留切片", meta: "file=\(model.fileName)")
                 modelContext.delete(model)
+                removed += 1
             }
         }
         if !orphans.isEmpty {
             try modelContext.save()
+            EKLog.info(.storage, "孤儿切片检查完成", meta: "repaired=\(repaired), removed=\(removed)")
         }
         return repaired
+    }
+
+    /// 修复因上次进程被系统回收/崩溃而停留在“等待恢复”状态的中断记录。
+    func repairStaleInterruptions() throws -> Int {
+        let descriptor = FetchDescriptor<InterruptionEvent>(
+            predicate: #Predicate { $0.recoveredAt == nil }
+        )
+        let stale = try modelContext.fetch(descriptor)
+        guard !stale.isEmpty else { return 0 }
+        for event in stale {
+            event.recoveredAt = event.beganAt
+            event.missedDuration = 0
+            event.recoverySource = "上次会话异常终止"
+            event.wasSuccessful = false
+        }
+        try modelContext.save()
+        EKLog.warning(.recovery, "已标记未闭环历史中断记录", meta: "count=\(stale.count)")
+        return stale.count
     }
 
     /// 将无 iCloud 权限时历史遗留的 `pendingUpload` 重置为 `localOnly`（避免无意义计数）。
@@ -211,6 +243,7 @@ actor RecordingStoreActor {
             item.syncStatus = .localOnly
         }
         try modelContext.save()
+        EKLog.info(.sync, "无 iCloud 权限，已将待同步切片降级为仅本地", meta: "count=\(items.count)")
     }
 
     // MARK: - 书签 CRUD
@@ -241,6 +274,25 @@ actor RecordingStoreActor {
         return try modelContext.fetch(descriptor).map { $0.snapshot() }
     }
 
+    func fetchBookmarks(overlapping start: Date, end: Date) throws -> [BookmarkSnapshot] {
+        let descriptor = FetchDescriptor<RecordingBookmark>(
+            predicate: #Predicate { $0.timestamp >= start && $0.timestamp <= end },
+            sortBy: [SortDescriptor(\.timestamp, order: .forward)]
+        )
+        return try modelContext.fetch(descriptor).map { $0.snapshot() }
+    }
+
+    func updateBookmark(id: UUID, newLabel: String) throws {
+        let cleanLabel = newLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        let descriptor = FetchDescriptor<RecordingBookmark>(
+            predicate: #Predicate { $0.id == id }
+        )
+        guard let model = try modelContext.fetch(descriptor).first else { return }
+        model.label = cleanLabel.isEmpty ? "重点标记" : cleanLabel
+        try modelContext.save()
+        EKLog.info(.storage, "更新书签备注", meta: "id=\(id.uuidString.prefix(8))")
+    }
+
     func deleteBookmark(id: UUID) throws {
         let descriptor = FetchDescriptor<RecordingBookmark>(
             predicate: #Predicate { $0.id == id }
@@ -248,10 +300,19 @@ actor RecordingStoreActor {
         if let model = try modelContext.fetch(descriptor).first {
             modelContext.delete(model)
             try modelContext.save()
+            EKLog.info(.storage, "删除书签", meta: "id=\(id.uuidString.prefix(8))")
         }
     }
 
     // MARK: - 中断日志 CRUD
+
+    func fetchRecentInterruptions(limit: Int = 30) throws -> [InterruptionSnapshot] {
+        var descriptor = FetchDescriptor<InterruptionEvent>(
+            sortBy: [SortDescriptor(\.beganAt, order: .reverse)]
+        )
+        descriptor.fetchLimit = max(1, limit)
+        return try modelContext.fetch(descriptor).map { $0.snapshot() }
+    }
 
     func insertInterruptionStart(id: UUID, beganAt: Date, reason: String) throws -> InterruptionSnapshot {
         let model = InterruptionEvent(

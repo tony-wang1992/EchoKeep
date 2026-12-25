@@ -159,6 +159,12 @@ actor SilenceTrimmerService {
         let keptDuration = merged.reduce(0.0) { $0 + $1.duration }
         let removedDuration = max(0, totalDuration - keptDuration)
 
+        EKLog.info(
+            .processing,
+            "静音能量分析完成",
+            meta: "dur=\(String(format: "%.1f", totalDuration))s, kept=\(String(format: "%.1f", keptDuration))s, removed=\(String(format: "%.1f", removedDuration))s, floor=\(String(format: "%.1f", noiseFloorDB))dB, thr=\(String(format: "%.1f", effectiveThresholdDB))dB, segs=\(merged.count)"
+        )
+
         return SilenceAnalysisResult(
             totalDuration: totalDuration,
             keptDuration: keptDuration,
@@ -363,6 +369,16 @@ actor SilenceTrimmerService {
                 return true
             }
             if !shouldContinue { break }
+        }
+
+        if reader.status == .failed {
+            let reason = reader.error?.localizedDescription ?? "AVAssetReader 中途读取失败"
+            EKLog.error(.processing, "静音分析读取音频失败，中止裁剪以防截断录音", error: reader.error)
+            throw NSError(
+                domain: "EchoKeep.SilenceTrimmer",
+                code: -4,
+                userInfo: [NSLocalizedDescriptionKey: reason]
+            )
         }
 
         if countInFrame > 0 {

@@ -30,8 +30,8 @@ final class InterruptionRecoveryManager {
     private var callDelegateProxy: CallObserverProxy?
     private let callQueue = DispatchQueue(label: "com.echokeep.callkit.observer", qos: .utility)
 
-    private var notificationTokens: [NSObjectProtocol] = []
-    private var retryTask: Task<Void, Never>?
+    private nonisolated(unsafe) var notificationTokens: [NSObjectProtocol] = []
+    private nonisolated(unsafe) var retryTask: Task<Void, Never>?
     private var isMonitoring = false
 
     private var activeInterruptionID: UUID?
@@ -189,6 +189,7 @@ final class InterruptionRecoveryManager {
                 reason = "音频会话被系统或其他 App 打断"
             }
             beginInterruptionTracking(at: now, reason: reason)
+            EKLog.warning(.recovery, "音频会话打断开始", meta: "reason=\(reason), hasCall=\(hasActiveCall)")
             engine.handleInterruptionBegan(at: now, reason: reason)
 
         case .ended:
@@ -198,6 +199,7 @@ final class InterruptionRecoveryManager {
             let source = hasShouldResume
                 ? "InterruptionEnded (shouldResume=true)"
                 : "InterruptionEnded (无 shouldResume 强制退避恢复)"
+            EKLog.info(.recovery, "音频会话打断结束", meta: "shouldResume=\(hasShouldResume), autoRecover=\(settingsProvider())")
             guard settingsProvider() else { return }
             scheduleBackoffRecovery(source: source, initialDelay: 0.5)
 
@@ -209,6 +211,7 @@ final class InterruptionRecoveryManager {
     private func handleCallStateChanged(hasActiveCall: Bool) {
         guard engine.isUserRecordingActive else { return }
         if hasActiveCall {
+            EKLog.warning(.recovery, "CallKit 检测到通话接通中")
             // 通话接通中，若尚未进入打断跟踪状态则补记
             if engine.state.isRecording {
                 let now = Date()
@@ -220,6 +223,7 @@ final class InterruptionRecoveryManager {
 
         // 所有通话已结束且当前处于等待恢复状态：主动延迟 1 秒发起一次恢复
         if engine.state.isWaitingOrRecovering, settingsProvider() {
+            EKLog.info(.recovery, "CallKit 检测到通话结束，计划 1s 后触发恢复")
             scheduleBackoffRecovery(source: "CallKit 通话结束触发", initialDelay: 1.0)
         }
     }
@@ -241,6 +245,7 @@ final class InterruptionRecoveryManager {
         guard relevantReasons.contains(reason) else { return }
 
         let label = Self.routeReasonDescription(reason)
+        EKLog.info(.audio, "检测到音频路由变化", meta: "reason=\(label), route=\(routeLabel)")
         Task { [weak self] in
             // 给予 iOS 底层音频路由切换 0.25s 稳定窗口
             try? await Task.sleep(for: .milliseconds(250))
@@ -254,6 +259,7 @@ final class InterruptionRecoveryManager {
 
     private func handleMediaServicesReset() {
         guard engine.isUserRecordingActive else { return }
+        EKLog.error(.recovery, "系统媒体服务重启 (mediaServicesWereReset)，准备重建录音引擎")
         cancelPendingRetry()
         let now = Date()
         beginInterruptionTracking(at: now, reason: "系统媒体服务重启 (mediaServicesWereReset)")
@@ -309,6 +315,7 @@ final class InterruptionRecoveryManager {
                 let attemptNumber = index + 1
                 self.currentRetryAttempts = attemptNumber
                 self.engine.markRecovering(attempt: attemptNumber, maxAttempts: maxAttempts)
+                EKLog.info(.recovery, "执行退避恢复尝试", meta: "attempt=\(attemptNumber)/\(maxAttempts), source=\(source)")
 
                 if let interruptionID = self.activeInterruptionID {
                     let store = self.store
@@ -323,6 +330,7 @@ final class InterruptionRecoveryManager {
 
                 let resumed = await self.engine.attemptResumeFromInterruption()
                 if resumed {
+                    EKLog.info(.recovery, "自动恢复成功", meta: "attempt=\(attemptNumber), source=\(source)")
                     self.completeActiveInterruption(
                         recoverySource: source,
                         attempts: attemptNumber,
@@ -333,6 +341,7 @@ final class InterruptionRecoveryManager {
             }
 
             // 所有退避尝试均失败，保持 waiting 状态以便下次 CallKit/前台/路由事件继续触发
+            EKLog.error(.recovery, "本轮退避恢复全部失败，保持等待状态", meta: "attempts=\(maxAttempts), source=\(source)")
             if self.engine.isUserRecordingActive {
                 self.engine.handleInterruptionBegan(
                     at: self.interruptionBeganAt ?? Date(),

@@ -87,8 +87,11 @@ actor MP3EncoderService {
         lame_set_quality(lame, 5) // 质量与速度的最佳平衡点
 
         guard lame_init_params(lame) >= 0 else {
+            EKLog.error(.processing, "LAME 参数初始化失败", meta: "sr=\(sampleRate), br=\(bitrateKbps)")
             throw MP3EncoderError.initializationFailed
         }
+
+        EKLog.info(.processing, "开始 MP3 离线编码", meta: "file=\(destinationURL.lastPathComponent), dur=\(String(format: "%.1f", durationSeconds))s, br=\(bitrateKbps)kbps")
 
         let fm = FileManager.default
         if fm.fileExists(atPath: destinationURL.path) {
@@ -169,6 +172,11 @@ actor MP3EncoderService {
                     }
                 }
 
+                if encodedBytes < 0 {
+                    EKLog.error(.processing, "LAME 编码返回错误码", meta: "code=\(encodedBytes)")
+                    throw MP3EncoderError.writerFailed("LAME 编码失败（错误码 \(encodedBytes)）")
+                }
+
                 if encodedBytes > 0 {
                     // 零拷贝 ArraySlice 写入，避免每帧分配临时 Data
                     try fileHandle.write(contentsOf: mp3Buffer.prefix(Int(encodedBytes)))
@@ -193,11 +201,16 @@ actor MP3EncoderService {
             guard let outBase = outPtr.bindMemory(to: UInt8.self).baseAddress else { return 0 }
             return lame_encode_flush(lame, outBase, Int32(outPtr.count))
         }
+        if flushedBytes < 0 {
+            EKLog.error(.processing, "LAME flush 返回错误码", meta: "code=\(flushedBytes)")
+            throw MP3EncoderError.writerFailed("LAME 冲刷缓冲失败（错误码 \(flushedBytes)）")
+        }
         if flushedBytes > 0 {
             try fileHandle.write(contentsOf: mp3Buffer.prefix(Int(flushedBytes)))
         }
 
         StoragePaths.applyBackgroundWritableProtection(to: destinationURL)
+        EKLog.info(.processing, "MP3 离线编码完成", meta: "file=\(destinationURL.lastPathComponent), size=\(StoragePaths.fileSizeBytes(at: destinationURL))")
         progress?(1.0)
         return destinationURL
         #else

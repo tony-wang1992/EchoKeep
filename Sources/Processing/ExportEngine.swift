@@ -7,6 +7,7 @@ struct ExportRequest: Sendable {
     let endDate: Date
     let format: ExportFormat
     let destination: ExportDestination
+    let alsoSaveToAppLibrary: Bool
     let enhanceSpeech: Bool
     let removeSilence: Bool
     let silenceTrimOptions: SilenceTrimOptions
@@ -82,7 +83,12 @@ actor ExportEngine {
             .reduce(0.0) { acc, seg in
                 let overlapStart = max(startDate, seg.startDate)
                 let overlapEnd = min(endDate, seg.endDate)
-                return acc + max(0, overlapEnd.timeIntervalSince(overlapStart))
+                let rawOverlap = max(0, overlapEnd.timeIntervalSince(overlapStart))
+                guard rawOverlap > 0 else { return acc }
+                // 若切片录制封存时已去静音，按实际音频时长/墙钟跨度比例缩放估算体积
+                let wallSpan = max(1.0, seg.endDate.timeIntervalSince(seg.startDate))
+                let ratio = (seg.duration > 0) ? min(1.0, seg.duration / wallSpan) : 1.0
+                return acc + rawOverlap * ratio
             }
 
         guard coveredSeconds > 0 else { return 0 }
@@ -137,22 +143,26 @@ actor ExportEngine {
             throw ExportError.noRecordingInRange
         }
 
+        EKLog.info(
+            .processing,
+            "开始导出任务",
+            meta: "title=\(request.title), fmt=\(request.format.rawValue), dst=\(request.destination.rawValue), trim=\(request.removeSilence), enh=\(request.enhanceSpeech), segs=\(overlapping.count)"
+        )
+
         let exportID = UUID()
         let fileName = makeExportFileName(title: request.title, format: request.format, id: exportID)
-        let finalURL: URL
-        if request.destination == .appLibrary {
-            finalURL = StoragePaths.exportURL(for: fileName)
-        } else {
-            finalURL = StoragePaths.tempDirectory.appendingPathComponent(fileName)
-        }
+        let shouldPersistInApp = (request.destination == .appLibrary) || request.alsoSaveToAppLibrary
+        let finalURL: URL = shouldPersistInApp
+            ? StoragePaths.exportURL(for: fileName)
+            : StoragePaths.tempDirectory.appendingPathComponent(fileName)
 
         progress?(0.05, "正在准备跨切片拼接…")
 
-        // 1. 先跨切片拼接并精准裁切为临时 M4A
+        // 1. 先跨切片拼接并精准裁切为临时 M4A，同时记录真实墙钟时间映射表
         let composedM4A = StoragePaths.uniqueTempURL(prefix: "composed", fileExtension: "m4a")
         defer { try? FileManager.default.removeItem(at: composedM4A) }
 
-        let composedDuration = try await composeRange(
+        let composed = try await composeRange(
             segments: overlapping,
             startDate: request.startDate,
             endDate: request.endDate,
@@ -160,7 +170,8 @@ actor ExportEngine {
         )
 
         var workingAudioURL = composedM4A
-        var effectiveDuration = composedDuration
+        var effectiveDuration = composed.duration
+        var timelineMap = composed.timelineMap
         var silenceRemovedSeconds: TimeInterval = 0
 
         // 2. 如需消除空白无说话部分，优先在增强/转码/转文字前执行，大幅缩小体积并提速转写
@@ -188,6 +199,9 @@ actor ExportEngine {
             workingAudioURL = outputTrimmed
             effectiveDuration = trimResult.analysis.keptDuration
             silenceRemovedSeconds = trimResult.analysis.removedDuration
+            if trimResult.wasTrimmed {
+                timelineMap = timelineMap.projected(through: trimResult.analysis.speechIntervals)
+            }
         }
 
         progress?(0.40, "拼接完成，正在处理…")
@@ -242,17 +256,20 @@ actor ExportEngine {
             let transcriptSegments = try await transcriber.transcribe(
                 audioURL: workingAudioURL,
                 startDate: request.startDate,
-                localeID: request.localeID
+                localeID: request.localeID,
+                timelineMap: timelineMap
             ) { subProgress in
                 progress?(0.62 + subProgress * 0.33, "离线转文字中 (\(Int(subProgress * 100))%)…")
             }
 
+            let bookmarks = (try? await store.fetchBookmarks(overlapping: request.startDate, end: request.endDate)) ?? []
             let text = Self.formatTranscript(
                 title: request.title,
                 startDate: request.startDate,
                 endDate: request.endDate,
                 duration: effectiveDuration,
                 segments: transcriptSegments,
+                bookmarks: bookmarks,
                 format: request.format,
                 includeAIPromptHeader: request.includeAIPromptHeader,
                 aiPromptText: request.aiPromptText
@@ -264,7 +281,7 @@ actor ExportEngine {
 
         let fileSize = StoragePaths.fileSizeBytes(at: finalURL)
         var savedSnapshot: ExportedItemSnapshot?
-        if request.destination == .appLibrary {
+        if shouldPersistInApp {
             savedSnapshot = try? await store.insertExportedItem(
                 id: exportID,
                 title: request.title,
@@ -279,6 +296,7 @@ actor ExportEngine {
             )
         }
 
+        EKLog.info(.processing, "导出任务完成", meta: "file=\(fileName), size=\(fileSize), dur=\(String(format: "%.1f", effectiveDuration))s, savedInApp=\(shouldPersistInApp)")
         progress?(1.0, "导出完成")
         return ExportResult(
             id: exportID,
@@ -336,13 +354,14 @@ actor ExportEngine {
 
     // MARK: - AVMutableComposition 跨切片精确拼接
 
-    /// 将跨越任意多个 30 分钟切片的 `[startDate, endDate]` 拼接为单一 `.m4a` 文件。
+    /// 将跨越任意多个 30 分钟切片的 `[startDate, endDate]` 拼接为单一 `.m4a` 文件，
+    /// 并返回总时长与墙钟时间映射表（自动兼容已预去静音的压缩切片）。
     func composeRange(
         segments: [SegmentSnapshot],
         startDate: Date,
         endDate: Date,
         outputURL: URL
-    ) async throws -> TimeInterval {
+    ) async throws -> (duration: TimeInterval, timelineMap: AudioTimelineMap) {
         let composition = AVMutableComposition()
         guard let track = composition.addMutableTrack(
             withMediaType: .audio,
@@ -353,6 +372,7 @@ actor ExportEngine {
 
         var cursor = CMTime.zero
         var insertedCount = 0
+        var timelinePieces: [TimelinePiece] = []
 
         for segment in segments {
             let localURL = try await cloudSync.ensureLocalFileAvailable(for: segment)
@@ -363,15 +383,22 @@ actor ExportEngine {
                 continue
             }
 
-            // 计算本切片在用户选区内的精确偏移
+            // 计算本切片在用户选区内的墙钟交集
             let overlapStart = max(startDate, segment.startDate)
             let overlapEnd = min(endDate, segment.endDate)
+            let wallSpan = max(0.05, segment.endDate.timeIntervalSince(segment.startDate))
             let rawStartOffset = max(0, overlapStart.timeIntervalSince(segment.startDate))
             let rawDuration = max(0, overlapEnd.timeIntervalSince(overlapStart))
             guard rawDuration > 0.05 else { continue }
 
-            let clampedStart = min(rawStartOffset, max(0, assetDuration.seconds - 0.05))
-            let clampedDuration = min(rawDuration, assetDuration.seconds - clampedStart)
+            // 兼容已预去静音切片：若物理音频显著短于墙钟跨度，按比例映射偏移与时长，避免报错 noRecordingInRange
+            let isPreTrimmed = (wallSpan - assetDuration.seconds) > 1.5
+            let scale = isPreTrimmed ? (assetDuration.seconds / wallSpan) : 1.0
+            let mappedStart = rawStartOffset * scale
+            let mappedDuration = rawDuration * scale
+
+            let clampedStart = min(mappedStart, max(0, assetDuration.seconds - 0.05))
+            let clampedDuration = min(mappedDuration, assetDuration.seconds - clampedStart)
             guard clampedDuration > 0.05 else { continue }
 
             let timeRange = CMTimeRange(
@@ -379,6 +406,16 @@ actor ExportEngine {
                 duration: CMTime(seconds: clampedDuration, preferredTimescale: 600)
             )
             try track.insertTimeRange(timeRange, of: sourceTrack, at: cursor)
+
+            let pieceStartSec = cursor.seconds
+            let pieceEndSec = pieceStartSec + timeRange.duration.seconds
+            timelinePieces.append(TimelinePiece(
+                audioStart: pieceStartSec,
+                audioEnd: pieceEndSec,
+                wallClockStart: overlapStart,
+                wallClockEnd: overlapEnd
+            ))
+
             cursor = CMTimeAdd(cursor, timeRange.duration)
             insertedCount += 1
         }
@@ -411,7 +448,7 @@ actor ExportEngine {
         }
 
         StoragePaths.applyBackgroundWritableProtection(to: outputURL)
-        return cursor.seconds
+        return (cursor.seconds, AudioTimelineMap(pieces: timelinePieces))
     }
 
     // MARK: - 文本格式化（适配 DeepSeek / 豆包 / 元宝 / Gemini）
@@ -422,17 +459,13 @@ actor ExportEngine {
         endDate: Date,
         duration: TimeInterval,
         segments: [TranscriptSegment],
+        bookmarks: [BookmarkSnapshot],
         format: ExportFormat,
         includeAIPromptHeader: Bool,
         aiPromptText: String
     ) -> String {
-        let dayFmt = DateFormatter()
-        dayFmt.dateFormat = "yyyy-MM-dd"
-        let timeFmt = DateFormatter()
-        timeFmt.dateFormat = "HH:mm:ss"
-
-        let dateString = dayFmt.string(from: startDate)
-        let rangeString = "\(timeFmt.string(from: startDate)) – \(timeFmt.string(from: endDate))"
+        let dateString = Formatters.dateYMD.string(from: startDate)
+        let rangeString = "\(Formatters.timeHMS.string(from: startDate)) – \(Formatters.timeHMS.string(from: endDate))"
         let durationString = formatDuration(duration)
 
         var lines: [String] = []
@@ -453,12 +486,28 @@ actor ExportEngine {
                 lines.append("")
             }
 
+            if !bookmarks.isEmpty {
+                lines.append("## 重点时间点书签")
+                lines.append("")
+                for bm in bookmarks {
+                    lines.append("- [\(Formatters.timeHMS.string(from: bm.timestamp))] \(bm.label)")
+                }
+                lines.append("")
+            }
+
             lines.append("## 带时间戳逐字稿")
             lines.append("")
         } else {
             lines.append("\(title)")
             lines.append("日期：\(dateString)  时间：\(rangeString)  时长：\(durationString)")
             lines.append(String(repeating: "-", count: 40))
+            if !bookmarks.isEmpty {
+                lines.append("重点书签：")
+                for bm in bookmarks {
+                    lines.append("  * [\(Formatters.timeHMS.string(from: bm.timestamp))] \(bm.label)")
+                }
+                lines.append(String(repeating: "-", count: 40))
+            }
             lines.append("")
         }
 
@@ -466,7 +515,7 @@ actor ExportEngine {
             lines.append("（该时间段内未识别到清晰人声内容）")
         } else {
             for seg in segments {
-                let ts = timeFmt.string(from: seg.wallClockDate)
+                let ts = Formatters.timeHMS.string(from: seg.wallClockDate)
                 lines.append("[\(ts)] \(seg.text)")
             }
         }

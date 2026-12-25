@@ -1,8 +1,6 @@
-import AVFoundation
 import SwiftData
 import SwiftUI
 import UIKit
-import UniformTypeIdentifiers
 
 enum ExportFilterMode: String, CaseIterable, Identifiable {
     case all = "全部"
@@ -16,8 +14,10 @@ struct ExportsView: View {
     @Query(sort: \ExportedItem.createdAt, order: .reverse) private var allItems: [ExportedItem]
 
     @State private var filterMode: ExportFilterMode = .all
-    @State private var playingItemID: UUID?
-    @State private var audioPlayer: AVPlayer?
+    @State private var searchText: String = ""
+    @State private var playback = AudioPlaybackController()
+    @State private var isDraggingSlider = false
+    @State private var sliderDraftValue: Double = 0
 
     @State private var itemToRename: ExportedItem?
     @State private var renameText: String = ""
@@ -27,18 +27,28 @@ struct ExportsView: View {
     @State private var shareURLs: [URL] = []
     @State private var showShareSheet = false
 
-    @State private var exporterDoc: ExportFileDocument?
-    @State private var exporterType: UTType = .data
-    @State private var exporterName: String = ""
-    @State private var showFileExporter = false
+    @State private var exportPickerURLs: [URL] = []
+    @State private var showDocumentExporter = false
     @State private var toastMessage: String?
 
     private var filteredItems: [ExportedItem] {
+        let base: [ExportedItem]
         switch filterMode {
-        case .all: return allItems
-        case .audio: return allItems.filter { $0.format.isAudio }
-        case .text: return allItems.filter { $0.format.isText }
+        case .all: base = allItems
+        case .audio: base = allItems.filter { $0.format.isAudio }
+        case .text: base = allItems.filter { $0.format.isText }
         }
+        let keyword = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !keyword.isEmpty else { return base }
+        return base.filter {
+            $0.title.lowercased().contains(keyword) ||
+            $0.format.shortName.lowercased().contains(keyword) ||
+            $0.fileName.lowercased().contains(keyword)
+        }
+    }
+
+    private var filteredTotalBytes: Int64 {
+        filteredItems.reduce(0) { $0 + $1.fileSize }
     }
 
     var body: some View {
@@ -52,6 +62,18 @@ struct ExportsView: View {
                 .pickerStyle(.segmented)
                 .padding(.horizontal, 16)
                 .padding(.vertical, 10)
+
+                if !filteredItems.isEmpty {
+                    HStack {
+                        Text("共 \(filteredItems.count) 个文件")
+                        Spacer()
+                        Text("合计 \(Formatters.bytes(filteredTotalBytes))")
+                    }
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 18)
+                    .padding(.bottom, 6)
+                }
 
                 if let toastMessage {
                     Text(toastMessage)
@@ -92,6 +114,7 @@ struct ExportsView: View {
                 }
             }
             .navigationTitle("已导出")
+            .searchable(text: $searchText, prompt: "搜索标题或格式 (M4A / MP3 / MD)")
             .onDisappear { stopPlayback() }
             .alert("重命名导出文件", isPresented: $showRenameAlert) {
                 TextField("新名称", text: $renameText)
@@ -110,21 +133,19 @@ struct ExportsView: View {
             .sheet(isPresented: $showShareSheet) {
                 ShareSheet(activityItems: shareURLs)
             }
-            .fileExporter(
-                isPresented: $showFileExporter,
-                document: exporterDoc,
-                contentType: exporterType,
-                defaultFilename: exporterName
-            ) { result in
-                if case .success = result {
-                    showToast("已保存到本机 / iCloud 云盘")
-                }
+            .sheet(isPresented: $showDocumentExporter) {
+                DocumentExportSheet(
+                    urls: exportPickerURLs,
+                    onCompletion: { _ in
+                        showToast("已保存到本机 / iCloud 云盘")
+                    }
+                )
             }
         }
     }
 
     private func exportRow(_ item: ExportedItem) -> some View {
-        let isPlaying = playingItemID == item.id
+        let isActiveItem = playback.playingItemID == item.id
 
         return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 12) {
@@ -161,7 +182,7 @@ struct ExportsView: View {
                     Button {
                         togglePlayback(for: item)
                     } label: {
-                        Image(systemName: isPlaying ? "stop.circle.fill" : "play.circle.fill")
+                        Image(systemName: isActiveItem ? "stop.circle.fill" : "play.circle.fill")
                             .font(.title2)
                             .foregroundStyle(Color("AccentColor"))
                     }
@@ -178,6 +199,49 @@ struct ExportsView: View {
                 }
             }
 
+            if isActiveItem {
+                HStack(spacing: 8) {
+                    Button {
+                        playback.togglePlayPause()
+                    } label: {
+                        Image(systemName: playback.isPlaying ? "pause.fill" : "play.fill")
+                            .font(.caption)
+                            .foregroundStyle(Color("AccentColor"))
+                    }
+                    .buttonStyle(.plain)
+
+                    Text(Formatters.durationHMS(isDraggingSlider ? sliderDraftValue : playback.currentTime))
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+
+                    Slider(
+                        value: Binding(
+                            get: { isDraggingSlider ? sliderDraftValue : playback.currentTime },
+                            set: { sliderDraftValue = $0 }
+                        ),
+                        in: 0...max(1, playback.duration > 0 ? playback.duration : item.duration),
+                        onEditingChanged: { editing in
+                            isDraggingSlider = editing
+                            if editing {
+                                playback.beginScrubbing()
+                                sliderDraftValue = playback.currentTime
+                            } else {
+                                playback.seek(to: sliderDraftValue, resumeAfter: true)
+                            }
+                        }
+                    )
+                    .tint(Color("AccentColor"))
+
+                    Button(playback.currentRateLabel) {
+                        playback.cyclePlaybackRate()
+                    }
+                    .font(.caption2.weight(.semibold))
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                }
+                .padding(.vertical, 2)
+            }
+
             HStack(spacing: 14) {
                 if item.format.isText {
                     Button {
@@ -192,10 +256,8 @@ struct ExportsView: View {
                 }
 
                 Button {
-                    exporterDoc = ExportFileDocument(fileURL: item.fileURL)
-                    exporterType = ExportFileDocument.contentType(for: item.format)
-                    exporterName = item.fileName
-                    showFileExporter = true
+                    exportPickerURLs = [item.fileURL]
+                    showDocumentExporter = true
                 } label: {
                     Label("存到文件/iCloud", systemImage: "icloud.and.arrow.up")
                 }
@@ -216,29 +278,30 @@ struct ExportsView: View {
     }
 
     private func togglePlayback(for item: ExportedItem) {
-        if playingItemID == item.id {
+        if playback.playingItemID == item.id {
             stopPlayback()
             return
         }
-        stopPlayback()
         guard FileManager.default.fileExists(atPath: item.fileURL.path) else {
             showToast("文件不存在")
             return
         }
-        let player = AVPlayer(url: item.fileURL)
-        audioPlayer = player
-        playingItemID = item.id
-        player.play()
+        playback.play(
+            url: item.fileURL,
+            itemID: item.id,
+            deleteTempOnStop: false,
+            isRecordingActive: coordinator.engine.isUserRecordingActive
+        )
     }
 
     private func stopPlayback() {
-        audioPlayer?.pause()
-        audioPlayer = nil
-        playingItemID = nil
+        playback.stop()
+        isDraggingSlider = false
+        sliderDraftValue = 0
     }
 
     private func deleteItem(_ item: ExportedItem) {
-        if playingItemID == item.id { stopPlayback() }
+        if playback.playingItemID == item.id { stopPlayback() }
         let id = item.id
         Task {
             try? await coordinator.store.deleteExportedItem(id: id)

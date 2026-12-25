@@ -21,13 +21,21 @@ struct RecordingTimelineView: View {
     @State private var silenceAnalysis: SilenceAnalysisResult?
     @State private var statusMessage: String?
 
-    @State private var previewPlayer: AVPlayer?
+    @State private var playback = AudioPlaybackController()
     @State private var previewTempURL: URL?
     @State private var isPreparingPreview = false
-    @State private var isPreviewPlaying = false
+    @State private var previewSliderValue: Double = 0
+    @State private var isDraggingPreviewSlider = false
 
     @State private var showExportSheet = false
     @State private var showDatePickerSheet = false
+
+    @State private var bookmarkToEdit: BookmarkSnapshot?
+    @State private var bookmarkEditText: String = ""
+    @State private var showBookmarkEditAlert = false
+
+    @State private var segmentToDelete: SegmentSnapshot?
+    @State private var showDeleteSegmentConfirm = false
 
     private var dayStart: Date {
         Calendar.current.startOfDay(for: selectedDate)
@@ -37,8 +45,42 @@ struct RecordingTimelineView: View {
         Calendar.current.date(byAdding: .day, value: 1, to: dayStart) ?? dayStart.addingTimeInterval(86400)
     }
 
+    private var activeSegmentID: UUID? {
+        coordinator.engine.currentSegmentID
+    }
+
+    /// 针对正在录制中的当前切片动态补全实时结束时间、时长与磁盘文件大小。
+    private var displaySegments: [SegmentSnapshot] {
+        guard let activeID = activeSegmentID else { return segments }
+        let now = max(Date(), coordinator.liveDisplayTick)
+        return segments.map { seg in
+            guard seg.id == activeID, seg.segmentType == .recording else { return seg }
+            let liveEnd = max(seg.startDate.addingTimeInterval(1), min(dayEnd, now))
+            let liveDuration = max(seg.duration, liveEnd.timeIntervalSince(seg.startDate))
+            let liveSize = seg.localURL.map { StoragePaths.fileSizeBytes(at: $0) } ?? seg.fileSize
+            return SegmentSnapshot(
+                id: seg.id,
+                startDate: seg.startDate,
+                endDate: liveEnd,
+                fileName: seg.fileName,
+                duration: liveDuration,
+                fileSize: liveSize,
+                syncStatus: seg.syncStatus,
+                segmentType: seg.segmentType,
+                sampleRate: seg.sampleRate,
+                bitRate: seg.bitRate,
+                musicRegions: seg.musicRegions,
+                note: seg.note
+            )
+        }
+    }
+
     private var recordingSegments: [SegmentSnapshot] {
-        segments.filter { $0.segmentType == .recording }
+        displaySegments.filter { $0.segmentType == .recording }
+    }
+
+    private var exportableCompletedSegments: [SegmentSnapshot] {
+        recordingSegments.filter { $0.id != activeSegmentID }
     }
 
     private var totalRecordingSeconds: TimeInterval {
@@ -76,7 +118,7 @@ struct RecordingTimelineView: View {
                         WaveformTimelineView(
                             dayStart: dayStart,
                             dayEnd: dayEnd,
-                            segments: segments,
+                            segments: displaySegments,
                             peaksBySegment: peaksBySegment,
                             bookmarks: bookmarks,
                             selectionStart: $selectionStart,
@@ -107,6 +149,14 @@ struct RecordingTimelineView: View {
                 removeSilenceBeforeExport = coordinator.settings.trimSilenceOnExportByDefault
                 silenceSensitivity = coordinator.settings.silenceTrimSensitivity
             }
+            .onChange(of: selectedDate) { _, _ in
+                stopPreview()
+                silenceAnalysis = nil
+                statusMessage = nil
+                // 切换日期时先将选区安全钳制在当日范围，防止 DatePicker 越界
+                selectionStart = dayStart
+                selectionEnd = min(dayEnd, dayStart.addingTimeInterval(3600))
+            }
             .onDisappear {
                 stopPreview()
                 // 离开时间轴页即释放波形数组与临时分析对象（磁盘 .wf 缓存秒级恢复）
@@ -116,12 +166,42 @@ struct RecordingTimelineView: View {
             .sheet(isPresented: $showExportSheet) {
                 ExportSheetView(
                     coordinator: coordinator,
-                    segments: recordingSegments,
+                    segments: exportableCompletedSegments,
                     initialStart: selectionStart,
                     initialEnd: selectionEnd,
                     initialRemoveSilence: removeSilenceBeforeExport,
                     initialSilenceSensitivity: silenceSensitivity
                 )
+            }
+            .alert("编辑书签备注", isPresented: $showBookmarkEditAlert) {
+                TextField("书签备注", text: $bookmarkEditText)
+                Button("取消", role: .cancel) {}
+                Button("保存") {
+                    if let target = bookmarkToEdit {
+                        let newText = bookmarkEditText
+                        Task {
+                            try? await coordinator.store.updateBookmark(id: target.id, newLabel: newText)
+                            await loadDayData()
+                        }
+                    }
+                }
+            }
+            .alert("确认删除该录音切片？", isPresented: $showDeleteSegmentConfirm) {
+                Button("取消", role: .cancel) { segmentToDelete = nil }
+                Button("删除", role: .destructive) {
+                    if let target = segmentToDelete {
+                        segmentToDelete = nil
+                        Task {
+                            try? await coordinator.store.deleteSegment(id: target.id)
+                            await coordinator.refreshTodayMetrics()
+                            await loadDayData()
+                        }
+                    }
+                }
+            } message: {
+                if let target = segmentToDelete {
+                    Text("将永久删除 \(Formatters.timeHMS.string(from: target.startDate)) – \(Formatters.timeHMS.string(from: target.endDate))（\(Formatters.bytes(target.fileSize))）及对应波形缓存。")
+                }
             }
             .sheet(isPresented: $showDatePickerSheet) {
                 NavigationStack {
@@ -243,14 +323,20 @@ struct RecordingTimelineView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
 
-            // 快捷选择与动作按钮
-            HStack(spacing: 8) {
-                Button("整天全选") {
-                    selectWholeDay()
+            // 快捷预设范围
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    Button("近 15 分钟") { selectRecent(minutes: 15) }
+                    Button("近 30 分钟") { selectRecent(minutes: 30) }
+                    Button("近 1 小时") { selectRecent(minutes: 60) }
+                    Button("整天全选") { selectWholeDay() }
                 }
                 .buttonStyle(.bordered)
-                .controlSize(.small)
+                .controlSize(.mini)
+            }
 
+            // 动作按钮
+            HStack(spacing: 8) {
                 Button {
                     Task { await analyzeMusicInSelectedSegments() }
                 } label: {
@@ -263,7 +349,7 @@ struct RecordingTimelineView: View {
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
-                .disabled(isAnalyzingMusic || recordingSegments.isEmpty)
+                .disabled(isAnalyzingMusic || exportableCompletedSegments.isEmpty)
 
                 Spacer()
 
@@ -273,12 +359,68 @@ struct RecordingTimelineView: View {
                     if isPreparingPreview {
                         ProgressView().controlSize(.small)
                     } else {
-                        Label(isPreviewPlaying ? "停止" : "试听", systemImage: isPreviewPlaying ? "stop.fill" : "play.fill")
+                        let active = playback.playingItemID != nil
+                        Label(active ? "停止试听" : "试听选段", systemImage: active ? "stop.fill" : "play.fill")
                     }
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
-                .disabled(recordingSegments.isEmpty)
+                .disabled(exportableCompletedSegments.isEmpty)
+            }
+
+            // 交互式试听进度与倍速控制条
+            if playback.playingItemID != nil || previewTempURL != nil {
+                VStack(spacing: 6) {
+                    HStack(spacing: 10) {
+                        Button {
+                            playback.togglePlayPause()
+                        } label: {
+                            Image(systemName: playback.isPlaying ? "pause.circle.fill" : "play.circle.fill")
+                                .font(.title3)
+                                .foregroundStyle(Color("AccentColor"))
+                        }
+                        .buttonStyle(.plain)
+
+                        Text(Formatters.durationHMS(isDraggingPreviewSlider ? previewSliderValue : playback.currentTime))
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+
+                        Slider(
+                            value: Binding(
+                                get: { isDraggingPreviewSlider ? previewSliderValue : playback.currentTime },
+                                set: { newVal in previewSliderValue = newVal }
+                            ),
+                            in: 0...max(1, playback.duration),
+                            onEditingChanged: { editing in
+                                isDraggingPreviewSlider = editing
+                                if editing {
+                                    playback.beginScrubbing()
+                                    previewSliderValue = playback.currentTime
+                                } else {
+                                    playback.seek(to: previewSliderValue, resumeAfter: true)
+                                }
+                            }
+                        )
+                        .tint(Color("AccentColor"))
+
+                        Text(Formatters.durationHMS(playback.duration))
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+
+                        Button(playback.currentRateLabel) {
+                            playback.cyclePlaybackRate()
+                        }
+                        .font(.caption2.weight(.semibold))
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .background(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(Color(.tertiarySystemGroupedBackground))
+                )
             }
 
             // 导出前编辑：消除空白无说话部分
@@ -351,7 +493,7 @@ struct RecordingTimelineView: View {
                 )
             }
             .buttonStyle(.plain)
-            .disabled(recordingSegments.isEmpty)
+            .disabled(exportableCompletedSegments.isEmpty)
         }
         .padding(14)
         .background(
@@ -397,27 +539,53 @@ struct RecordingTimelineView: View {
                 .font(.caption.weight(.medium))
                 .foregroundStyle(.secondary)
             ForEach(bookmarks) { bm in
-                Button {
-                    selectionStart = max(dayStart, bm.timestamp.addingTimeInterval(-60))
-                    selectionEnd = min(dayEnd, bm.timestamp.addingTimeInterval(300))
-                } label: {
-                    HStack {
-                        Image(systemName: "bookmark.fill")
-                            .foregroundStyle(.yellow)
-                        Text(Formatters.timeHMS.string(from: bm.timestamp))
-                            .font(.caption.monospacedDigit().weight(.semibold))
-                            .foregroundStyle(.primary)
-                        Text(bm.label)
+                HStack(spacing: 8) {
+                    Button {
+                        selectionStart = max(dayStart, bm.timestamp.addingTimeInterval(-60))
+                        selectionEnd = min(dayEnd, bm.timestamp.addingTimeInterval(300))
+                    } label: {
+                        HStack {
+                            Image(systemName: "bookmark.fill")
+                                .foregroundStyle(.yellow)
+                            Text(Formatters.timeHMS.string(from: bm.timestamp))
+                                .font(.caption.monospacedDigit().weight(.semibold))
+                                .foregroundStyle(.primary)
+                            Text(bm.label)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                            Spacer()
+                            Image(systemName: "scope")
+                                .font(.caption)
+                                .foregroundStyle(Color("AccentColor"))
+                        }
+                    }
+                    .buttonStyle(.plain)
+
+                    Menu {
+                        Button {
+                            bookmarkToEdit = bm
+                            bookmarkEditText = bm.label
+                            showBookmarkEditAlert = true
+                        } label: {
+                            Label("编辑备注", systemImage: "pencil")
+                        }
+                        Button(role: .destructive) {
+                            Task {
+                                try? await coordinator.store.deleteBookmark(id: bm.id)
+                                await loadDayData()
+                            }
+                        } label: {
+                            Label("删除书签", systemImage: "trash")
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis")
                             .font(.caption)
                             .foregroundStyle(.secondary)
-                        Spacer()
-                        Image(systemName: "scope")
-                            .font(.caption)
-                            .foregroundStyle(Color("AccentColor"))
+                            .padding(6)
                     }
-                    .padding(.vertical, 6)
                 }
-                .buttonStyle(.plain)
+                .padding(.vertical, 4)
             }
         }
         .padding(14)
@@ -428,12 +596,14 @@ struct RecordingTimelineView: View {
     }
 
     private var segmentsListCard: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        let items = displaySegments
+        return VStack(alignment: .leading, spacing: 8) {
             Text("当日切片明细（点击快速选中整段）")
                 .font(.caption.weight(.medium))
                 .foregroundStyle(.secondary)
 
-            ForEach(segments) { seg in
+            ForEach(items) { seg in
+                let isCurrentActive = (seg.id == activeSegmentID)
                 if seg.segmentType == .interruptionGap {
                     HStack {
                         Image(systemName: "phone.down.fill")
@@ -452,39 +622,85 @@ struct RecordingTimelineView: View {
                     }
                     .padding(.vertical, 6)
                 } else {
-                    Button {
-                        selectionStart = max(dayStart, seg.startDate)
-                        selectionEnd = min(dayEnd, seg.endDate)
-                    } label: {
-                        HStack {
-                            Image(systemName: "waveform")
-                                .foregroundStyle(Color("AccentColor"))
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("\(Formatters.timeHMS.string(from: seg.startDate)) – \(Formatters.timeHMS.string(from: seg.endDate))")
-                                    .font(.caption.monospacedDigit().weight(.semibold))
-                                    .foregroundStyle(.primary)
-                                HStack(spacing: 6) {
-                                    Text(Formatters.bytes(seg.fileSize))
-                                    Text("·")
-                                    Text(seg.syncStatus.displayName)
-                                    if !seg.musicRegions.isEmpty {
-                                        Text("· 音乐 \(seg.musicRegions.count) 处")
-                                            .foregroundStyle(.purple)
+                    HStack(spacing: 8) {
+                        Button {
+                            selectionStart = max(dayStart, seg.startDate)
+                            selectionEnd = min(dayEnd, max(seg.startDate.addingTimeInterval(1), seg.endDate))
+                        } label: {
+                            HStack {
+                                Image(systemName: isCurrentActive ? "record.circle.fill" : "waveform")
+                                    .foregroundStyle(isCurrentActive ? Color.red : Color("AccentColor"))
+                                VStack(alignment: .leading, spacing: 2) {
+                                    HStack(spacing: 6) {
+                                        Text("\(Formatters.timeHMS.string(from: seg.startDate)) – \(Formatters.timeHMS.string(from: seg.endDate))")
+                                            .font(.caption.monospacedDigit().weight(.semibold))
+                                            .foregroundStyle(.primary)
+                                        if isCurrentActive {
+                                            Text("录制中")
+                                                .font(.caption2.weight(.semibold))
+                                                .padding(.horizontal, 5)
+                                                .padding(.vertical, 1)
+                                                .background(Capsule().fill(Color.red.opacity(0.18)))
+                                                .foregroundStyle(.red)
+                                        }
                                     }
+                                    HStack(spacing: 6) {
+                                        Text(Formatters.bytes(seg.fileSize))
+                                        Text("·")
+                                        Text(seg.syncStatus.displayName)
+                                        if !seg.musicRegions.isEmpty {
+                                            Text("· 音乐 \(seg.musicRegions.count) 处")
+                                                .foregroundStyle(.purple)
+                                        }
+                                        if !seg.note.isEmpty {
+                                            Text("· \(seg.note)")
+                                        }
+                                    }
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
                                 }
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
+                                Spacer()
+                                Text(Formatters.durationCompact(seg.duration))
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(.secondary)
                             }
-                            Spacer()
-                            Text(Formatters.durationCompact(seg.duration))
-                                .font(.caption2.monospacedDigit())
-                                .foregroundStyle(.secondary)
                         }
-                        .padding(.vertical, 6)
+                        .buttonStyle(.plain)
+
+                        if !isCurrentActive {
+                            Button(role: .destructive) {
+                                segmentToDelete = seg
+                                showDeleteSegmentConfirm = true
+                            } label: {
+                                Image(systemName: "trash")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .padding(6)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("删除该切片")
+                        }
                     }
-                    .buttonStyle(.plain)
+                    .padding(.vertical, 6)
+                    .contextMenu {
+                        Button {
+                            selectionStart = max(dayStart, seg.startDate)
+                            selectionEnd = min(dayEnd, max(seg.startDate.addingTimeInterval(1), seg.endDate))
+                        } label: {
+                            Label("选中该切片", systemImage: "scope")
+                        }
+                        if !isCurrentActive {
+                            Button(role: .destructive) {
+                                segmentToDelete = seg
+                                showDeleteSegmentConfirm = true
+                            } label: {
+                                Label("删除此切片", systemImage: "trash")
+                            }
+                        }
+                    }
                 }
-                if seg.id != segments.last?.id {
+                if seg.id != items.last?.id {
                     Divider()
                 }
             }
@@ -511,16 +727,21 @@ struct RecordingTimelineView: View {
         if let first = loadedSegments.first(where: { $0.segmentType == .recording }),
            let last = loadedSegments.last(where: { $0.segmentType == .recording }) {
             let clampedFirst = max(dayStart, first.startDate)
-            let clampedLast = min(dayEnd, max(first.startDate.addingTimeInterval(1), last.endDate))
-            if selectionStart < dayStart || selectionStart > dayEnd || selectionEnd <= selectionStart {
+            let clampedLast = min(dayEnd, max(clampedFirst.addingTimeInterval(1), last.endDate))
+            let isOutOfDay = selectionStart < dayStart || selectionStart >= dayEnd || selectionEnd > dayEnd || selectionEnd <= selectionStart
+            if isOutOfDay {
                 selectionStart = clampedFirst
                 selectionEnd = clampedLast
             }
+        } else {
+            selectionStart = dayStart
+            selectionEnd = min(dayEnd, dayStart.addingTimeInterval(3600))
         }
 
-        // 仅保留当前所选日期的波形峰值，避免切换多天后内存不断累积
+        // 仅保留当前所选日期的已封存切片波形峰值，避免切换多天后内存不断累积
+        let activeID = activeSegmentID
         var newPeaks: [UUID: [Float]] = [:]
-        for seg in loadedSegments where seg.segmentType == .recording {
+        for seg in loadedSegments where seg.segmentType == .recording && seg.id != activeID {
             guard let url = seg.localURL, seg.isLocalFilePresent else { continue }
             let peaks = await coordinator.waveformCache.peaks(for: seg, localURL: url)
             if !peaks.isEmpty {
@@ -533,11 +754,18 @@ struct RecordingTimelineView: View {
     private func selectWholeDay() {
         guard let first = recordingSegments.first, let last = recordingSegments.last else { return }
         selectionStart = max(dayStart, first.startDate)
-        selectionEnd = min(dayEnd, last.endDate)
+        selectionEnd = min(dayEnd, max(selectionStart.addingTimeInterval(1), last.endDate))
+    }
+
+    private func selectRecent(minutes: Int) {
+        let end = recordingSegments.last.map { min(dayEnd, $0.endDate) } ?? min(dayEnd, Date())
+        let start = max(dayStart, end.addingTimeInterval(-TimeInterval(minutes * 60)))
+        selectionStart = min(start, end.addingTimeInterval(-1))
+        selectionEnd = max(selectionStart.addingTimeInterval(1), end)
     }
 
     private func analyzeMusicInSelectedSegments() async {
-        let targets = recordingSegments.filter {
+        let targets = exportableCompletedSegments.filter {
             $0.endDate > selectionStart && $0.startDate < selectionEnd && $0.isLocalFilePresent
         }
         guard !targets.isEmpty else { return }
@@ -559,7 +787,7 @@ struct RecordingTimelineView: View {
     }
 
     private func analyzeSilenceInSelection() async {
-        let overlapping = recordingSegments.filter { $0.endDate > selectionStart && $0.startDate < selectionEnd }
+        let overlapping = exportableCompletedSegments.filter { $0.endDate > selectionStart && $0.startDate < selectionEnd }
         guard !overlapping.isEmpty else { return }
 
         isAnalyzingSilence = true
@@ -586,11 +814,11 @@ struct RecordingTimelineView: View {
     }
 
     private func togglePreviewSelection() async {
-        if isPreviewPlaying {
+        if playback.playingItemID != nil || previewTempURL != nil {
             stopPreview()
             return
         }
-        let overlapping = recordingSegments.filter { $0.endDate > selectionStart && $0.startDate < selectionEnd }
+        let overlapping = exportableCompletedSegments.filter { $0.endDate > selectionStart && $0.startDate < selectionEnd }
         guard !overlapping.isEmpty else { return }
 
         isPreparingPreview = true
@@ -620,22 +848,25 @@ struct RecordingTimelineView: View {
                 )
             }
             previewTempURL = previewURL
-            let player = AVPlayer(url: previewURL)
-            previewPlayer = player
-            isPreviewPlaying = true
-            player.play()
+            playback.play(
+                url: previewURL,
+                itemID: UUID(),
+                deleteTempOnStop: true,
+                isRecordingActive: coordinator.engine.isUserRecordingActive
+            )
         } catch {
+            try? FileManager.default.removeItem(at: previewURL)
             statusMessage = "试听准备失败：\(error.localizedDescription)"
         }
     }
 
     private func stopPreview() {
-        previewPlayer?.pause()
-        previewPlayer = nil
-        isPreviewPlaying = false
+        playback.stop()
         if let url = previewTempURL {
             try? FileManager.default.removeItem(at: url)
             previewTempURL = nil
         }
+        isDraggingPreviewSlider = false
+        previewSliderValue = 0
     }
 }

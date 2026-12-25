@@ -75,10 +75,32 @@ struct SettingsView: View {
                 Section("通话与第三方 App 打断恢复") {
                     Toggle("打断结束后自动退避重连", isOn: $settings.autoRecoverAfterInterruption)
                     NavigationLink {
-                        InterruptionLogView()
+                        InterruptionLogView(coordinator: coordinator)
                     } label: {
                         Label("查看打断与恢复日志", systemImage: "clock.arrow.circlepath")
                     }
+                }
+
+                // 运行诊断与日志
+                Section {
+                    NavigationLink {
+                        DiagnosticLogView(coordinator: coordinator)
+                    } label: {
+                        HStack {
+                            Label("运行诊断与日志", systemImage: "stethoscope")
+                            Spacer()
+                            if coordinator.diagnosticWarningCount > 0 {
+                                Text("\(coordinator.diagnosticWarningCount) 条告警")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(.orange)
+                            }
+                        }
+                    }
+                    Toggle("详细调试日志 (Debug)", isOn: $settings.verboseDiagnosticLogging)
+                } header: {
+                    Text("故障排查与日志")
+                } footer: {
+                    Text("默认仅记录重要信息、警告与错误（合并 3 秒落盘，总占用不超过 1 MB）。仅在排查异常时开启详细调试日志。")
                 }
 
                 // iCloud 自动同步策略（兼容自签降级）
@@ -91,6 +113,11 @@ struct SettingsView: View {
 
                     if coordinator.cloudAvailability.isAvailable {
                         Toggle("自动同步已完成切片至 iCloud", isOn: $settings.iCloudAutoSyncEnabled)
+                            .onChange(of: settings.iCloudAutoSyncEnabled) { _, newValue in
+                                if newValue {
+                                    Task { await coordinator.runCloudSyncPassIfAllowed() }
+                                }
+                            }
                         Toggle("仅 Wi-Fi 同步", isOn: $settings.syncOnlyOnWiFi)
                         Toggle("仅充电时同步", isOn: $settings.syncOnlyWhenCharging)
                         Picker("本地缓存自动清理", selection: $settings.autoPurgeLocalDays) {
@@ -161,6 +188,10 @@ struct SettingsView: View {
                     LabeledContent("原始录音切片", value: Formatters.bytes(storage.recordingsBytes))
                     LabeledContent("已导出文件", value: Formatters.bytes(storage.exportsBytes))
                     LabeledContent("波形缓存", value: Formatters.bytes(storage.waveformCacheBytes))
+                    LabeledContent("运行日志", value: Formatters.bytes(storage.logsBytes))
+                    if let freeBytes = StoragePaths.availableDiskBytes() {
+                        LabeledContent("设备剩余可用", value: Formatters.bytes(freeBytes))
+                    }
                     Button("清理波形与临时缓存") {
                         StoragePaths.clearWaveformCache()
                         StoragePaths.clearTempDirectory()
@@ -168,8 +199,14 @@ struct SettingsView: View {
                         storage = StoragePaths.totalStorageSummary()
                         showCacheClearedToast = true
                     }
+                    Button("清理运行日志", role: .destructive) {
+                        DiagnosticLogger.shared.clearAllLogs()
+                        coordinator.refreshDiagnosticWarningCount()
+                        storage = StoragePaths.totalStorageSummary()
+                        showCacheClearedToast = true
+                    }
                     if showCacheClearedToast {
-                        Text("已清理缓存")
+                        Text("已完成清理")
                             .font(.caption)
                             .foregroundStyle(Color("AccentColor"))
                     }
@@ -179,6 +216,7 @@ struct SettingsView: View {
             .onAppear {
                 storage = StoragePaths.totalStorageSummary()
                 coordinator.refreshCoreMLModelStatus()
+                coordinator.refreshDiagnosticWarningCount()
             }
         }
     }
